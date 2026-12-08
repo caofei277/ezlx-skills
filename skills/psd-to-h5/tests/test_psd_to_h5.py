@@ -427,5 +427,216 @@ class TestEndToEndAndDiff(unittest.TestCase):
             self.assertTrue(any("font source file" in f for f in failures))
 
 
+class TestV2Upgrades(unittest.TestCase):
+    def test_solid_fill_and_placeholder_detection_and_html_div(self):
+        from PIL import Image
+
+        solid = Image.new("RGBA", (800, 600), (221, 221, 221, 255))
+        self.assertEqual(export_psd.inspect_solid_fill(solid), "#dddddd")
+
+        transparent_corner = solid.copy()
+        transparent_corner.putpixel((0, 0), (221, 221, 221, 0))
+        self.assertIsNone(export_psd.inspect_solid_fill(transparent_corner))
+
+        black_block = Image.new("RGBA", (300, 120), (0, 0, 0, 255))
+        self.assertEqual(
+            export_psd.detect_placeholder_hint(black_block, [0, 0, 300, 120], "shape"),
+            "large-solid-black-region",
+        )
+        small_black = Image.new("RGBA", (30, 30), (0, 0, 0, 255))
+        self.assertIsNone(export_psd.detect_placeholder_hint(small_black, [0, 0, 30, 30], "shape"))
+
+        html_div = render_common.render_standalone_layer_html(
+            {
+                "name": "背景",
+                "kind": "pixel",
+                "bounds": [0, 0, 750, 1000],
+                "opacity": 255,
+                "rendered_opacity": True,
+                "asset": "assets/0000-layer.png",
+                "solid_color": "#dddddd",
+                "css_background_eligible": True,
+            },
+            0,
+            "semantic",
+        )
+        self.assertIn('<div class="psd-layer psd-solid"', html_div)
+        self.assertIn("background-color:#dddddd;", html_div)
+
+    def test_input_element_css_and_flow_candidates_and_empty_warning(self):
+        from PIL import Image
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+
+        css = render_common.build_stage_css(
+            width=750,
+            height=1334,
+            max_stage_width=750,
+            min_viewport_width=320,
+            center=True,
+            platform="mobile",
+            prefix="flow",
+            include_hotspot=True,
+        )
+        self.assertIn(".flow-input", css)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            psd_path = root / "home.psd"
+            psd = PSDImage.new("RGB", (750, 1200), color=(221, 221, 221))
+            bg_layer = PixelLayer.frompil(Image.new("RGBA", (750, 1200), (221, 221, 221, 255)), psd, top=0, left=0)
+            bg_layer.name = "背景"
+            search_layer = PixelLayer.frompil(Image.new("RGBA", (550, 56), (255, 255, 255, 255)), psd, top=42, left=174)
+            search_layer.name = "搜索栏"
+            psd.append(bg_layer)
+            psd.append(search_layer)
+            psd.save(psd_path)
+
+            proj = root / "proj"
+            subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "init_project.py"), str(proj), "--design-width", "750", "--design-height", "1200", "--psd", str(psd_path)],
+                check=True, capture_output=True, text=True,
+            )
+            flow_path = proj / "flow.json"
+            flow = json.loads(flow_path.read_text(encoding="utf-8"))
+            self.assertIn("canvases", flow["_fontAudit"])
+            self.assertEqual(flow["_fontAudit"]["canvases"][0]["width"], 750)
+            cands = flow["screens"][0].get("_elementCandidates") or []
+            self.assertTrue(any(c["suggestedId"] == "搜索栏" and c["suggestedType"] == "input" for c in cands))
+
+            # Empty elements triggers non-blocking warning in validate_flow
+            val_empty = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "validate_flow.py"), str(flow_path), "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(val_empty.returncode, 0, msg=val_empty.stdout + val_empty.stderr)
+            self.assertIn("no interactive elements", val_empty.stdout)
+
+            # Configure an input element and build
+            flow["screens"][0]["elements"] = [
+                {
+                    "id": "search-input",
+                    "type": "input",
+                    "bounds": [185, 48, 660, 92],
+                    "placeholder": "输入搜索关键词",
+                    "description": "商品搜索框",
+                }
+            ]
+            flow_path.write_text(json.dumps(flow, ensure_ascii=False, indent=2), encoding="utf-8")
+            subprocess.run([sys.executable, str(SCRIPTS_DIR / "validate_flow.py"), str(flow_path), "--strict"], check=True, capture_output=True, text=True)
+            subprocess.run([sys.executable, str(SCRIPTS_DIR / "build_flow.py"), str(flow_path)], check=True, capture_output=True, text=True)
+
+            build_meta = json.loads((proj / "output" / "flow-build.json").read_text(encoding="utf-8"))
+            self.assertEqual(build_meta["states"]["home:default"]["elements"][0]["type"], "input")
+            page_dir = proj / "output" / build_meta["pages"]["home"]["asset_dir"]
+            app_js = (page_dir / "app.js").read_text(encoding="utf-8")
+            self.assertIn("element.type === 'input'", app_js)
+            self.assertIn("flow-solid", app_js)
+            manifest = json.loads((page_dir / "default" / "manifest.json").read_text(encoding="utf-8"))
+            bg_records = [l for l in manifest["layers"] if l["name"] == "背景"]
+            self.assertTrue(bg_records and bg_records[0].get("css_background_eligible"))
+            self.assertEqual(bg_records[0].get("solid_color"), "#dddddd")
+
+    def test_semantic_regions_annotate_snap_and_clean_plate(self):
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create synthetic 750x200 banner with a white rounded search bar at [174, 42, 727, 97]
+            img = Image.new("RGBA", (750, 200), (210, 45, 45, 255))
+            draw = ImageDraw.Draw(img)
+            draw.rounded_rectangle((174, 42, 726, 96), radius=16, fill=(255, 255, 255, 255))
+            # Draw dark placeholder text pixels strictly inside inner box
+            draw.rectangle((210, 62, 360, 76), fill=(120, 120, 120, 255))
+            preview_path = root / "preview.png"
+            img.save(preview_path)
+
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps({
+                "canvas": {"width": 750, "height": 200},
+                "layers": [
+                    {"index": 0, "name": "搜索栏", "path": ["top", "搜索栏"], "kind": "smartobject", "bounds": [174, 42, 727, 97], "asset": "assets/0000.png"},
+                ],
+            }), encoding="utf-8")
+
+            ann_png = root / "annotated.png"
+            ann_json = root / "candidates.json"
+            res_ann = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "semantic_regions.py"),
+                    "annotate", str(manifest_path), str(preview_path),
+                    "--out", str(ann_png), "--out-json", str(ann_json),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            ann_data = json.loads(res_ann.stdout)
+            self.assertEqual(ann_data["candidate_count"], 1)
+            self.assertTrue(ann_png.is_file())
+            self.assertTrue(ann_json.is_file())
+
+            # Test snap from a coarse bounding box
+            res_snap = subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "semantic_regions.py"),
+                    "snap", str(preview_path), "--coarse", "160,34,736,106",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            snap_data = json.loads(res_snap.stdout)
+            sb = snap_data["snapped_bounds"]
+            self.assertLessEqual(abs(sb[0] - 174), 2)
+            self.assertLessEqual(abs(sb[1] - 42), 2)
+            self.assertLessEqual(abs(sb[2] - 727), 2)
+            self.assertLessEqual(abs(sb[3] - 97), 2)
+            self.assertEqual(snap_data["fill_color"], "#ffffff")
+            self.assertGreater(snap_data["border_radius"], 0)
+
+            # Test clean-plate preserves outer frame and erases interior text
+            cleaned_path = root / "cleaned.png"
+            ib = snap_data["inner_safe_bounds"]
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "semantic_regions.py"),
+                    "clean-plate", str(preview_path),
+                    "--box", f"{ib[0]},{ib[1]},{ib[2]},{ib[3]}",
+                    "--out", str(cleaned_path),
+                    "--backup",
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            orig_arr = np.asarray(Image.open(preview_path).convert("RGBA"))
+            clean_arr = np.asarray(Image.open(cleaned_path).convert("RGBA"))
+            # Outer banner pixel untouched
+            self.assertTrue(np.array_equal(orig_arr[0:35, :, :], clean_arr[0:35, :, :]))
+            # Rounded border row at y=42 untouched
+            self.assertTrue(np.array_equal(orig_arr[42, :, :], clean_arr[42, :, :]))
+            # Interior text erased to pure white
+            self.assertTrue(np.all(clean_arr[65:72, 220:340, :3] == 255))
+
+            # Test clean-plate interp mode on gradient background
+            grad = np.zeros((100, 100, 4), dtype=np.uint8)
+            for y in range(100):
+                grad[y, :, 0] = 100 + y
+                grad[y, :, 1] = 150
+                grad[y, :, 2] = 200
+                grad[y, :, 3] = 255
+            grad[40:60, 20:80, :3] = 0  # dark text
+            grad_src = root / "grad.png"
+            grad_out = root / "grad-clean.png"
+            Image.fromarray(grad, "RGBA").save(grad_src)
+            subprocess.run(
+                [
+                    sys.executable, str(SCRIPTS_DIR / "semantic_regions.py"),
+                    "clean-plate", str(grad_src), "--box", "20,40,80,60",
+                    "--mode", "interp", "--out", str(grad_out),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            grad_clean = np.asarray(Image.open(grad_out).convert("RGBA"))
+            # Middle row y=50 should be close to 100+50=150 instead of 0
+            self.assertGreater(int(grad_clean[50, 50, 0]), 140)
+
+
 if __name__ == "__main__":
     unittest.main()
