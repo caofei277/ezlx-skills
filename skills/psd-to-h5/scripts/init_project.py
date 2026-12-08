@@ -89,6 +89,7 @@ def main() -> None:
             "project.designWidth": {"作用": "PSD 设计稿宽度，必须与 PSD 画布一致。", "示例": args.design_width},
             "project.designHeight": {"作用": "PSD 设计稿高度，必须与 PSD 画布一致。", "示例": args.design_height},
             "project.outputDir": {"作用": "构建产物目录，相对于 flow.json。", "示例": "output"},
+            "project.assetFormat": {"作用": "可选的切片图像格式：png（默认）、webp 或 auto（大尺寸不透明图自动用 WebP，带透明通道用 PNG）。", "示例": "png"},
             "project.textMode": {"作用": "是否使用 WebFont 语义文字。语义文字的 CSS 字体栈始终是 PSD 原字体、skill 内置兜底字体、系统字体；原字体缺失时默认阻止构建，只有显式 --allow-missing-fonts 才允许临时使用兜底栈。", "示例": "semantic"},
             "project.platform": {"作用": "目标视口类型。universal 兼容移动端和 PC，mobile 适合 H5，pc 适合桌面固定画布。", "示例": "universal"},
             "project.layout": {"作用": "所有 PSD 元素共同使用的画布缩放规则；不要让单个元素自行使用另一套尺寸单位。", "示例": {"mode": "canvas", "scale": "down-only", "maxStageWidth": 1440, "minViewportWidth": 1024, "center": True}},
@@ -202,8 +203,9 @@ def main() -> None:
             project["fonts"].setdefault(item["name"], suggested_mapping(item["name"]))
         audit = audit_project_fonts(scan["required"], project, root)
         flow["_fontAudit"] = {
-            "说明": "初始化时从 PSD 文本图层读取的字体清单；字体文件必须由用户放入 fonts/ 并在 project.fonts 中确认路径。",
+            "说明": "初始化时从可见 PSD 文本图层读取的字体清单；字体文件必须由用户放入 fonts/ 并在 project.fonts 中确认路径。",
             "required": scan["required"],
+            "hiddenRequired": scan.get("hidden_required", []),
             "missingMapping": audit["missing_mapping"],
             "missingSource": audit["missing_source"],
             "scanErrors": scan["errors"],
@@ -212,6 +214,7 @@ def main() -> None:
         flow["_fontAudit"] = {
             "说明": "初始化时尚未提供 PSD；填写 screens[].default 和 overlays[].psd 后运行 analyze_fonts.py flow.json --update。",
             "required": [],
+            "hiddenRequired": [],
             "missingMapping": [],
             "missingSource": [],
             "scanErrors": [],

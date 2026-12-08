@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the asset and effect-rendering quality produced by export_psd.py.
+"""Validate the asset, font, interaction, and effect-rendering quality of psd-to-h5 outputs.
 
 Supports both single-PSD export (a root manifest.json) and flow builds (a
 flow-build.json whose states each carry their own manifest.json under an
@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+
+
+VALID_EFFECT_RENDER_MODES = ("composite", "composite-context", "composite-effect")
 
 
 def check_manifest(base_dir: Path, manifest: dict, tag: str) -> list[str]:
@@ -34,6 +37,8 @@ def check_manifest(base_dir: Path, manifest: dict, tag: str) -> list[str]:
             failures.append(f"[{tag}] {len(fatal_errors)} fatal layer/composite errors are recorded in manifest.json")
         else:
             print(f"warning: [{tag}] {len(errors)} non-fatal layer/composite errors are recorded in manifest.json")
+    for warning in manifest.get("warnings", []) or []:
+        print(f"warning: [{tag}] {warning}")
     effect_fallbacks = int(manifest.get("effect_fallback_count", 0) or 0)
     if effect_fallbacks:
         failures.append(f"[{tag}] {effect_fallbacks} effect-bearing layers used topil fallback; install psd-tools[composite]")
@@ -41,7 +46,7 @@ def check_manifest(base_dir: Path, manifest: dict, tag: str) -> list[str]:
         if layer.get("kind") == "group":
             if not layer.get("effects") or layer.get("asset_scope") != "group-effect" or layer.get("flatten_reason") != "group-level-effect":
                 failures.append(f"[{tag}] group layer {layer.get('name')!r} was flattened without an explicit group-level effect boundary")
-        if layer.get("effects") and layer.get("render_mode") not in ("composite", "composite-context"):
+        if layer.get("effects") and layer.get("render_mode") not in VALID_EFFECT_RENDER_MODES:
             failures.append(f"[{tag}] effect layer {layer.get('name')!r} was not rendered with composite support")
     if manifest.get("group_effect_count"):
         print(f"warning: [{tag}] {manifest['group_effect_count']} explicit group-level effect boundary asset(s) are recorded")
@@ -97,6 +102,52 @@ def check_flow_pages(output: Path, flow: dict, failures: list[str]) -> None:
             failures.append(f"[initial] missing initial HTML: {initial_html}")
 
 
+def check_flow_fonts_and_interactions(output: Path, flow: dict, failures: list[str]) -> None:
+    """Verify generated font assets, font audit completion, and resolved hotspots."""
+    interaction_gaps = flow.get("interaction_gaps") or []
+    for gap in interaction_gaps:
+        failures.append(
+            f"[interaction] {gap.get('state')} -> {gap.get('trigger')}: {gap.get('reason', 'missing element')}"
+        )
+
+    for font_name, record in (flow.get("fonts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        for key in ("woff2", "woff"):
+            rel = record.get(key)
+            if not isinstance(rel, str) or not rel:
+                failures.append(f"[font:{font_name}] missing generated {key} path")
+                continue
+            path = safe_output_path(output, rel, f"font:{font_name}", failures)
+            if path and not path.is_file():
+                failures.append(f"[font:{font_name}] missing generated {key} file: {rel}")
+
+    for font_id, record in (flow.get("fallback_fonts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        for item in record.get("files") or []:
+            rel = item.get("path") if isinstance(item, dict) else None
+            if isinstance(rel, str) and rel:
+                path = safe_output_path(output, rel, f"fallback-font:{font_id}", failures)
+                if path and not path.is_file():
+                    failures.append(f"[fallback-font:{font_id}] missing bundled fallback file: {rel}")
+
+    audit = flow.get("font_audit") or {}
+    missing = audit.get("missing") or []
+    unconfigured = audit.get("unconfigured") or []
+    compression_errors = audit.get("compression_errors") or []
+    if flow.get("semantic_font_fallback"):
+        if missing or unconfigured or compression_errors:
+            print("warning: [fonts] incomplete preview build using fallback font stack (--allow-missing-fonts)")
+    elif flow.get("text_mode") == "semantic":
+        if missing:
+            failures.append(f"[fonts] {len(missing)} required PSD font source file(s) are missing")
+        if unconfigured:
+            failures.append(f"[fonts] {len(unconfigured)} required PSD font mapping(s) are unconfigured")
+        if compression_errors:
+            failures.append(f"[fonts] {len(compression_errors)} font compression error(s) occurred")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: validate_output.py OUTPUT_DIR", file=sys.stderr)
@@ -122,6 +173,7 @@ def main() -> int:
             return 1
         flow = json.loads(flow_path.read_text(encoding="utf-8"))
         check_flow_pages(output, flow, failures)
+        check_flow_fonts_and_interactions(output, flow, failures)
         for state_key, state in flow.get("states", {}).items():
             for layer in state.get("layers", []):
                 asset = layer.get("asset")
@@ -135,8 +187,6 @@ def main() -> int:
             if isinstance(manifest_relative, str) and manifest_relative:
                 state_manifest = safe_output_path(output, manifest_relative, state_key, failures)
             else:
-                # Compatibility with flow-build files created before explicit
-                # manifest paths were recorded.
                 layer = next((l for l in state.get("layers", []) if l.get("asset")), None)
                 if layer:
                     asset_path = safe_output_path(output, layer["asset"], state_key, failures)
@@ -167,7 +217,7 @@ def main() -> int:
         for failure in failures:
             print(f"error: {failure}", file=sys.stderr)
         return 1
-    print(f"valid: {checked} manifest(s), no fatal export or effect fallback errors")
+    print(f"valid: {checked} manifest(s), no fatal export, font, interaction, or effect fallback errors")
     return 0
 
 

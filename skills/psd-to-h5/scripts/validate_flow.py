@@ -118,6 +118,9 @@ def validate_visual_entries(
         if not isinstance(entry_id, str) or not entry_id:
             errors.append(f"{screen_id} {entry_name[:-1]} needs a non-empty id")
             continue
+        if "/" in entry_id or "\\" in entry_id or entry_id in (".", "..") or ".." in entry_id:
+            errors.append(f"{screen_id}:{entry_id} id must not contain path separators or '..'")
+            continue
         if entry_id in seen_states:
             errors.append(f"duplicate state id: {screen_id}:{entry_id}")
         seen_states.add(entry_id)
@@ -165,6 +168,9 @@ def main() -> int:
     platform = project.get("platform", "universal")
     if platform not in ("universal", "mobile", "pc"):
         errors.append("project.platform must be universal, mobile, or pc")
+    asset_format = project.get("assetFormat", "png")
+    if asset_format not in ("png", "webp", "auto"):
+        errors.append("project.assetFormat must be png, webp, or auto")
     layout = project.get("layout", {})
     if not isinstance(layout, dict):
         errors.append("project.layout must be an object")
@@ -277,8 +283,9 @@ def main() -> int:
             font_audit = audit_project_fonts(font_scan["required"], project, base_dir)
             if not args.no_update_fonts:
                 data["_fontAudit"] = {
-                    "说明": "由 validate_flow.py 根据 PSD 文本图层自动补齐；用户必须把对应 TTF/OTF 放入 fonts/ 并确认 project.fonts 路径。",
+                    "说明": "由 validate_flow.py 根据可见 PSD 文本图层自动补齐；用户必须把对应 TTF/OTF 放入 fonts/ 并确认 project.fonts 路径。",
                     "required": font_scan["required"],
+                    "hiddenRequired": font_scan.get("hidden_required", []),
                     "missingMapping": font_audit["missing_mapping"],
                     "missingSource": font_audit["missing_source"],
                     "scanErrors": font_scan["errors"],
@@ -286,6 +293,8 @@ def main() -> int:
                 flow_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 if added_fonts:
                     print(f"font mappings added to flow.json: {', '.join(added_fonts)}")
+            for item in font_scan.get("hidden_required", []):
+                warnings.append(f"hidden-layer font (non-blocking): {item['name']} ({', '.join(item['psds'])})")
             for item in font_scan["errors"]:
                 issue(f"font scan failed for {item['psd']}: {item['reason']}", errors, warnings, args.strict)
             for item in font_audit["missing_mapping"]:

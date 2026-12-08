@@ -4,13 +4,21 @@
 from __future__ import annotations
 
 import argparse
-from html import escape
 import json
 import math
 import re
 import sys
 from pathlib import Path
 from typing import Any, Iterable
+
+from render_common import (
+    MANUAL_LINE_BREAK_JS,
+    build_stage_css,
+    infer_font_weight,
+    render_standalone_layer_html,
+    sanitize_stem,
+    semantic_eligibility,
+)
 
 
 def fail(message: str) -> None:
@@ -24,6 +32,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("output", type=Path, help="New output directory")
     parser.add_argument("--include-hidden", action="store_true", help="Export hidden leaf layers too")
     parser.add_argument("--text-mode", choices=("raster", "semantic"), default="raster")
+    parser.add_argument("--format", dest="asset_format", choices=("png", "webp", "auto"), default="png", help="Asset image format (default: png; auto uses WebP for large opaque images)")
+    parser.add_argument("--platform", choices=("universal", "mobile", "pc"), default="universal", help="Target viewport family for standalone HTML preview")
     parser.add_argument("--allow-render-fallback", action="store_true", help="Allow effect-bearing layers to fall back to topil when composite rendering fails")
     parser.add_argument("--force", action="store_true", help="Allow overwriting generated files in an existing output directory")
     return parser.parse_args()
@@ -33,7 +43,7 @@ def load_dependencies(require_composite: bool = True):
     try:
         from PIL import Image  # noqa: F401
         from psd_tools import PSDImage
-    except ImportError as exc:
+    except ImportError:
         fail("missing dependencies; run: python3 -m pip install psd-tools Pillow")
     if require_composite:
         missing = []
@@ -51,20 +61,15 @@ def load_dependencies(require_composite: bool = True):
     return PSDImage
 
 
-def safe_filename(name: str, index: int) -> str:
+def safe_filename(name: str, index: int, ext: str = "png") -> str:
     ascii_name = name.encode("ascii", "ignore").decode("ascii")
     ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", ascii_name).strip("-.")[:48]
-    return f"{index:04d}-{ascii_name or 'layer'}.png"
+    return f"{index:04d}-{ascii_name or 'layer'}.{ext}"
 
 
 def html_filename(source_stem: str) -> str:
     """Use the PSD title as the standalone preview document name."""
-    stem = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "-", source_stem.strip())
-    stem = re.sub(r"\s+", "-", stem)
-    stem = re.sub(r"-{2,}", "-", stem).strip(" .-_") or "psd-page"
-    if stem.lower() in {".", "..", "index"}:
-        stem = f"{stem}-page"
-    return f"{stem}.html"
+    return f"{sanitize_stem(source_stem, fallback='psd-page', reserve_index=True)}.html"
 
 
 def as_bounds(value: Any) -> list[int] | None:
@@ -82,6 +87,38 @@ def layer_text(layer: Any) -> str | None:
         return None
     value = getattr(layer, "text", None)
     return value if isinstance(value, str) else None
+
+
+def layer_transform_metrics(layer: Any) -> tuple[float, float, float]:
+    """Return (scale_x, scale_y, rotation_deg) from a type layer's 2D affine matrix."""
+    transform = getattr(layer, "transform", None)
+    if not transform or len(transform) < 4:
+        return 1.0, 1.0, 0.0
+    try:
+        a, b, c, d = (float(transform[0]), float(transform[1]), float(transform[2]), float(transform[3]))
+    except (TypeError, ValueError):
+        return 1.0, 1.0, 0.0
+    scale_x = math.hypot(a, b) or 1.0
+    scale_y = math.hypot(c, d) or scale_x or 1.0
+    rotation_deg = math.degrees(math.atan2(b, a))
+    return scale_x, scale_y, round(rotation_deg, 3)
+
+
+def layer_has_warp(layer: Any) -> bool:
+    """Detect whether a Photoshop type layer has non-trivial warp deformation."""
+    warp = getattr(layer, "warp", None)
+    if not warp:
+        return False
+    try:
+        style = warp.get(b"warpStyle") if hasattr(warp, "get") else None
+        if style is not None:
+            enum_val = getattr(style, "enum", style)
+            if enum_val in (b"warpNone", "warpNone"):
+                return False
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _first_style_data(engine: dict[str, Any]) -> dict[str, Any]:
@@ -115,50 +152,121 @@ def _justification(value: Any) -> str:
     }.get(value, "left")
 
 
+def count_rendered_lines(image: Any, font_size: float = 16.0) -> int:
+    """Count visual text lines in an RGBA image while merging intra-glyph stroke gaps.
+
+    Characters such as 二, 三, =, or ： have transparent horizontal gaps inside a
+    single line. Merging vertical gaps smaller than ~22% of font_size prevents
+    splitting one visual line into multiple false blocks.
+    """
+    try:
+        rgba = image.convert("RGBA") if getattr(image, "mode", None) != "RGBA" else image
+        alpha = rgba.getchannel("A")
+        w, h = rgba.size
+        if w <= 0 or h <= 0:
+            return 0
+        try:
+            import numpy as np
+
+            active_rows = (np.asarray(alpha).max(axis=1) > 10).tolist()
+        except Exception:
+            raw = alpha.tobytes()
+            active_rows = [max(raw[y * w : (y + 1) * w]) > 10 for y in range(h)]
+
+        spans: list[tuple[int, int]] = []
+        start: int | None = None
+        for y, active in enumerate(active_rows):
+            if active and start is None:
+                start = y
+            elif not active and start is not None:
+                spans.append((start, y - 1))
+                start = None
+        if start is not None:
+            spans.append((start, h - 1))
+        if not spans:
+            return 0
+        min_gap = max(2, int(round(max(8.0, float(font_size or 16.0)) * 0.22)))
+        merged = [spans[0]]
+        for span_start, span_end in spans[1:]:
+            prev_start, prev_end = merged[-1]
+            if span_start - prev_end - 1 < min_gap:
+                merged[-1] = (prev_start, span_end)
+            else:
+                merged.append((span_start, span_end))
+        return len(merged)
+    except Exception:
+        return 0
+
+
 def text_layout(layer: Any, text: str) -> dict[str, Any]:
-    """Extract paragraph geometry and leading from Photoshop EngineData."""
+    """Extract transform-scaled paragraph geometry and leading from Photoshop EngineData."""
     engine = getattr(layer, "engine_dict", {}) or {}
     style = _first_style_data(engine)
     paragraph = _first_paragraph_properties(engine)
-    font_size = _number(style.get("FontSize")) or 16.0
-    leading = _number(style.get("Leading"))
+    scale_x, scale_y, rotation_deg = layer_transform_metrics(layer)
+    raw_font_size = _number(style.get("FontSize")) or 16.0
+    font_size = raw_font_size * scale_y
+    raw_leading = _number(style.get("Leading"))
+    leading = raw_leading * scale_y if raw_leading is not None else None
     auto_leading = _number(paragraph.get("AutoLeading")) or 1.2
     use_auto_leading = bool(style.get("AutoLeading")) or leading is None or leading <= 0
     line_height = font_size * auto_leading if use_auto_leading else leading
     is_paragraph = bool(re.search(r"[\r\n]", text)) or paragraph.get("Justification") == 3
-    result = {
+    return {
         "text_layout": "paragraph" if is_paragraph else "single-line",
         "line_height": round(line_height, 4),
         "line_height_source": "auto-leading" if use_auto_leading else "explicit-leading",
         "auto_leading": auto_leading,
         "text_align": _justification(paragraph.get("Justification", 0)),
-        "first_line_indent": _number(paragraph.get("FirstLineIndent")) or 0,
-        "start_indent": _number(paragraph.get("StartIndent")) or 0,
-        "end_indent": _number(paragraph.get("EndIndent")) or 0,
-        "space_before": _number(paragraph.get("SpaceBefore")) or 0,
-        "space_after": _number(paragraph.get("SpaceAfter")) or 0,
+        "first_line_indent": round((_number(paragraph.get("FirstLineIndent")) or 0.0) * scale_x, 4),
+        "start_indent": round((_number(paragraph.get("StartIndent")) or 0.0) * scale_x, 4),
+        "end_indent": round((_number(paragraph.get("EndIndent")) or 0.0) * scale_x, 4),
+        "space_before": round((_number(paragraph.get("SpaceBefore")) or 0.0) * scale_y, 4),
+        "space_after": round((_number(paragraph.get("SpaceAfter")) or 0.0) * scale_y, 4),
+        "rotation_deg": rotation_deg,
+        "has_warp": layer_has_warp(layer),
     }
-    # Count actual rendered line blocks in the PSD glyph pixels. This distinguishes
-    # manual line breaks (PSD lines == segment count) from auto-wrapped paragraphs
-    # (PSD lines > segment count), which the browser must keep in pre-wrap mode.
-    try:
-        img = layer.composite().convert("RGBA")
-        alpha = img.getchannel("A")
-        w, h = img.size
-        blocks = 0
-        in_block = False
-        for y in range(h):
-            row = alpha.crop((0, y, w, y + 1))
-            if row.getextrema()[1] > 10:
-                if not in_block:
-                    blocks += 1
-                    in_block = True
-            else:
-                in_block = False
-        result["psd_line_count"] = blocks
-    except Exception:
-        result["psd_line_count"] = 0
-    return result
+
+
+def _extract_run_style(
+    data: dict[str, Any],
+    font_set: list[Any],
+    paragraph: dict[str, Any],
+    scale_x: float,
+    scale_y: float,
+) -> dict[str, Any]:
+    raw_index = data.get("Font")
+    index = int(raw_index) if raw_index is not None else -1
+    font_name = ""
+    if 0 <= index < len(font_set):
+        font_name = str(font_set[index].get("Name", "")).strip().strip("'\"")
+    raw_size = _number(data.get("FontSize"))
+    font_size = raw_size * scale_y if raw_size is not None else None
+    raw_leading = _number(data.get("Leading"))
+    leading = raw_leading * scale_y if raw_leading is not None else None
+    auto_leading = _number(paragraph.get("AutoLeading")) or 1.2
+    use_auto_leading = bool(data.get("AutoLeading")) or leading is None or leading <= 0
+    fill = data.get("FillColor") or {}
+    values = fill.get("Values") or []
+    color = None
+    if len(values) >= 4:
+        # Photoshop stores this color as alpha, red, green, blue.
+        color = "#%02x%02x%02x" % tuple(max(0, min(255, round(float(value) * 255))) for value in values[1:4])
+    # Tracking is in 1/1000 em relative to FontSize; because font_size already
+    # includes scale_y, expressing letter_spacing in em only needs scale_x/scale_y.
+    aspect_ratio = (scale_x / scale_y) if scale_y else 1.0
+    tracking_em = float(data.get("Tracking", 0) or 0) / 1000.0 * aspect_ratio
+    return {
+        "font_family": font_name,
+        "font_size": round(font_size, 4) if font_size is not None else None,
+        "font_weight": infer_font_weight(font_name, faux_bold=bool(data.get("FauxBold"))),
+        "font_style": "italic" if data.get("FauxItalic") else "normal",
+        "letter_spacing": round(tracking_em, 6),
+        "color": color,
+        "line_height": round((font_size or 16.0) * auto_leading if use_auto_leading else leading, 4),
+        "line_height_source": "auto-leading" if use_auto_leading else "explicit-leading",
+        "transform_scale": [round(scale_x, 4), round(scale_y, 4)],
+    }
 
 
 def text_styles(layer: Any) -> list[dict[str, Any]]:
@@ -171,62 +279,174 @@ def text_styles(layer: Any) -> list[dict[str, Any]]:
         font_set = resources.get("FontSet", []) or []
         runs = ((engine.get("StyleRun") or {}).get("RunArray") or [])
         paragraph = _first_paragraph_properties(engine)
+        scale_x, scale_y, _ = layer_transform_metrics(layer)
         styles: list[dict[str, Any]] = []
         for run in runs:
             data = ((run.get("StyleSheet") or {}).get("StyleSheetData") or {})
-            raw_index = data.get("Font")
-            index = int(raw_index) if raw_index is not None else -1
-            font_name = ""
-            if 0 <= index < len(font_set):
-                font_name = str(font_set[index].get("Name", "")).strip().strip("'\"")
-            raw_size = data.get("FontSize")
-            font_size = float(raw_size) if raw_size is not None else None
-            leading = _number(data.get("Leading"))
-            auto_leading = _number(paragraph.get("AutoLeading")) or 1.2
-            use_auto_leading = bool(data.get("AutoLeading")) or leading is None or leading <= 0
-            fill = data.get("FillColor") or {}
-            values = fill.get("Values") or []
-            color = None
-            if len(values) >= 4:
-                # Photoshop stores this color as alpha, red, green, blue.
-                color = "#%02x%02x%02x" % tuple(max(0, min(255, round(float(value) * 255))) for value in values[1:4])
-            styles.append({
-                "font_family": font_name,
-                "font_size": font_size,
-                "font_weight": 700 if data.get("FauxBold") or "Bold" in font_name else 400,
-                "font_style": "italic" if data.get("FauxItalic") else "normal",
-                "letter_spacing": float(data.get("Tracking", 0) or 0) / 1000,
-                "color": color,
-                "line_height": round((font_size or 16.0) * auto_leading if use_auto_leading else leading, 4),
-                "line_height_source": "auto-leading" if use_auto_leading else "explicit-leading",
-            })
+            styles.append(_extract_run_style(data, font_set, paragraph, scale_x, scale_y))
         return [style for style in styles if style.get("font_family") or style.get("font_size")]
     except Exception:
         return []
 
 
-def has_effects(layer: Any) -> bool:
+def text_runs(layer: Any, text: str) -> list[dict[str, Any]]:
+    """Split text into styled runs using StyleRun.RunLengthArray when multi-styled."""
+    if getattr(layer, "kind", None) != "type" or not text:
+        return []
     try:
-        return bool(list(getattr(layer, "effects", ()) or ()))
+        engine = getattr(layer, "engine_dict", {}) or {}
+        resources = getattr(layer, "resource_dict", {}) or {}
+        font_set = resources.get("FontSet", []) or []
+        style_run = engine.get("StyleRun") or {}
+        run_array = style_run.get("RunArray") or []
+        lengths = style_run.get("RunLengthArray") or []
+        if not run_array or len(run_array) != len(lengths):
+            return []
+        paragraph = _first_paragraph_properties(engine)
+        scale_x, scale_y, _ = layer_transform_metrics(layer)
+        result: list[dict[str, Any]] = []
+        cursor = 0
+        total = len(text)
+        for run, raw_len in zip(run_array, lengths):
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError):
+                continue
+            if length <= 0 or cursor >= total:
+                continue
+            segment = text[cursor : min(cursor + length, total)]
+            cursor += length
+            if not segment:
+                continue
+            data = ((run.get("StyleSheet") or {}).get("StyleSheetData") or {})
+            style = _extract_run_style(data, font_set, paragraph, scale_x, scale_y)
+            result.append({"text": segment, **style})
+        if cursor < total and result:
+            result[-1]["text"] += text[cursor:]
+        return result
     except Exception:
-        return False
+        return []
+
+
+def enabled_effects(layer: Any) -> list[Any]:
+    try:
+        items = list(getattr(layer, "effects", ()) or ())
+    except Exception:
+        return []
+    return [effect for effect in items if getattr(effect, "enabled", True)]
+
+
+def has_effects(layer: Any) -> bool:
+    return bool(enabled_effects(layer))
 
 
 def effect_padding(layer: Any) -> int:
     """Estimate the outward extent needed for effects that can exceed layer.bbox."""
     maximum = 0.0
-    try:
-        for effect in getattr(layer, "effects", ()) or ():
-            name = type(effect).__name__
-            size = float(getattr(effect, "size", 0) or 0)
-            distance = float(getattr(effect, "distance", 0) or 0)
-            angle = math.radians(float(getattr(effect, "angle", 90) or 90))
-            if name in ("DropShadow", "OuterGlow", "Shadow"):
-                spread = size * 0.5 + 2.0
-                maximum = max(maximum, spread + max(abs(distance * math.cos(angle)), abs(distance * math.sin(angle))))
-    except Exception:
-        return 0
+    for effect in enabled_effects(layer):
+        name = type(effect).__name__
+        size = float(getattr(effect, "size", 0) or 0)
+        distance = float(getattr(effect, "distance", 0) or 0)
+        angle = math.radians(float(getattr(effect, "angle", 90) or 90))
+        if name in ("DropShadow", "Shadow"):
+            blur_reach = size * 1.5 + 4.0
+            offset = max(abs(distance * math.cos(angle)), abs(distance * math.sin(angle)))
+            maximum = max(maximum, blur_reach + offset)
+        elif name == "OuterGlow":
+            maximum = max(maximum, size * 1.5 + 4.0)
+        elif name == "Stroke":
+            position = getattr(effect, "position", b"OutF")
+            if position in (b"OutF", "OutF", "OutsetFrame"):
+                maximum = max(maximum, size + 2.0)
+            elif position in (b"CtrF", "CtrF", "CenteredFrame"):
+                maximum = max(maximum, size * 0.5 + 2.0)
     return int(math.ceil(maximum))
+
+
+def _effect_rgb(effect: Any, default: tuple[int, int, int] = (0, 0, 0)) -> tuple[int, int, int]:
+    desc = getattr(effect, "color", None)
+    if desc is None or not hasattr(desc, "get"):
+        return default
+    try:
+        r = desc.get(b"Rd  ")
+        g = desc.get(b"Grn ")
+        b = desc.get(b"Bl  ")
+        if r is None or g is None or b is None:
+            return default
+        return (
+            max(0, min(255, int(round(float(r))))),
+            max(0, min(255, int(round(float(g))))),
+            max(0, min(255, int(round(float(b))))),
+        )
+    except Exception:
+        return default
+
+
+def _has_outer_shadow_or_glow(layer: Any) -> bool:
+    return any(type(e).__name__ in ("DropShadow", "OuterGlow", "Shadow") for e in enabled_effects(layer))
+
+
+def synthesize_outer_effects(isolated: Any, layer: Any) -> Any:
+    """Render enabled DropShadow and OuterGlow cleanly onto a transparent canvas.
+
+    This avoids cropping the flattened PSD (which leaks opaque backgrounds and
+    overlapping sibling/upper layers into transparent regions and overlays).
+    """
+    from PIL import Image, ImageChops, ImageFilter
+
+    base = isolated.convert("RGBA")
+    width, height = base.size
+    source_alpha = base.getchannel("A")
+    effects = [e for e in enabled_effects(layer) if type(e).__name__ in ("DropShadow", "OuterGlow", "Shadow")]
+    if not effects:
+        return base
+
+    backdrop = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    for effect in effects:
+        name = type(effect).__name__
+        opacity_pct = float(getattr(effect, "opacity", 75.0) or 0.0)
+        opacity = max(0.0, min(1.0, opacity_pct / 100.0))
+        if opacity <= 0.0:
+            continue
+        size = max(0.0, float(getattr(effect, "size", 0.0) or 0.0))
+        choke_pct = max(0.0, min(100.0, float(getattr(effect, "choke", 0.0) or 0.0)))
+        default_rgb = (255, 255, 255) if name == "OuterGlow" else (0, 0, 0)
+        rgb = _effect_rgb(effect, default_rgb)
+
+        mask = source_alpha.copy()
+        if name in ("DropShadow", "Shadow"):
+            distance = float(getattr(effect, "distance", 0.0) or 0.0)
+            angle = math.radians(float(getattr(effect, "angle", 90.0) or 90.0))
+            # Photoshop angle points from shadow toward light source; screen Y goes down.
+            dx = int(round(-distance * math.cos(angle)))
+            dy = int(round(distance * math.sin(angle)))
+            if dx != 0 or dy != 0:
+                shifted = Image.new("L", (width, height), 0)
+                shifted.paste(mask, (dx, dy))
+                mask = shifted
+
+        spread_px = int(round((size * (choke_pct / 100.0)) * 0.5))
+        if spread_px >= 1:
+            kernel = min(31, spread_px * 2 + 1)
+            if kernel >= 3:
+                mask = mask.filter(ImageFilter.MaxFilter(kernel))
+
+        blur_radius = max(0.0, size * (1.0 - choke_pct / 200.0) * 0.5)
+        if blur_radius > 0.1:
+            mask = mask.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+
+        if opacity < 0.999:
+            mask = mask.point(lambda value: int(round(value * opacity)))
+
+        if name in ("DropShadow", "Shadow") and getattr(effect, "layer_knocks_out", True):
+            inv_source = ImageChops.invert(source_alpha)
+            mask = ImageChops.multiply(mask, inv_source)
+
+        effect_img = Image.new("RGBA", (width, height), (*rgb, 0))
+        effect_img.putalpha(mask)
+        backdrop = Image.alpha_composite(backdrop, effect_img)
+
+    return Image.alpha_composite(backdrop, base)
 
 
 def clamp_bounds(bounds: list[int], canvas_size: tuple[int, int]) -> list[int]:
@@ -246,11 +466,50 @@ def effect_context_bounds(bounds: list[int], padding: int, canvas_size: tuple[in
     )
 
 
-def walk_layers(node: Any, parent_visible: bool = True, path: tuple[str, ...] = ()) -> Iterable[tuple[Any, bool, tuple[str, ...]]]:
-    for child in node:
+def composite_banded(psd: Any, band_height: int = 24000):
+    """Banded viewport composite fallback for canvases exceeding psd-tools' 30000px limit."""
+    from PIL import Image
+
+    width, height = int(psd.width), int(psd.height)
+    stitched = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    y = 0
+    while y < height:
+        y1 = min(y + band_height, height)
+        piece = psd.composite(viewport=(0, y, width, y1), force=True)
+        if piece.mode != "RGBA":
+            piece = piece.convert("RGBA")
+        stitched.paste(piece, (0, y))
+        y = y1
+    return stitched
+
+
+def walk_layers(
+    node: Any,
+    parent_visible: bool = True,
+    path: tuple[str, ...] = (),
+) -> Iterable[tuple[Any, bool, tuple[str, ...], list[Any]]]:
+    """Yield (layer, visible, path, clipped_children).
+
+    Clipping layers (layer.clipping == True) are associated with their preceding
+    base layer because psd-tools already composites them into base.composite().
+    Yielding them separately would export unmasked duplicate rectangles on top.
+    """
+    children = list(node)
+    index = 0
+    while index < len(children):
+        child = children[index]
         current_path = path + (str(getattr(child, "name", "layer")),)
         visible = parent_visible and bool(getattr(child, "visible", True))
-        yield child, visible, current_path
+        clipped: list[Any] = []
+        if not bool(getattr(child, "clipping", False)):
+            next_index = index + 1
+            while next_index < len(children) and bool(getattr(children[next_index], "clipping", False)):
+                clipped.append(children[next_index])
+                next_index += 1
+            index = next_index
+        else:
+            index += 1
+        yield child, visible, current_path, clipped
         # A group with its own Photoshop effect is an explicit raster boundary;
         # keep it as one effect asset. Ordinary groups remain structural.
         if getattr(child, "kind", None) == "group" and not has_effects(child):
@@ -268,17 +527,20 @@ def render_layer(
     try:
         bounds = as_bounds(getattr(layer, "bbox", None))
         padding = effect_padding(layer)
-        if padding and bounds and context_image is not None:
-            context_bounds = effect_context_bounds(bounds, padding, canvas_size)
-            original_bounds = clamp_bounds(bounds, canvas_size)
-            image = context_image.crop(tuple(context_bounds)).convert("RGBA")
-            isolated = layer.composite(viewport=tuple(original_bounds))
-            if isolated is not None:
-                isolated = isolated.convert("RGBA")
-                offset = (original_bounds[0] - context_bounds[0], original_bounds[1] - context_bounds[1])
-                image.paste(isolated, offset, isolated)
-            return image, "composite-context", composite_error, context_bounds
-        image = layer.composite()
+        if padding and bounds:
+            expanded_bounds = effect_context_bounds(bounds, padding, canvas_size)
+            if expanded_bounds[2] > expanded_bounds[0] and expanded_bounds[3] > expanded_bounds[1]:
+                isolated = layer.composite(viewport=tuple(expanded_bounds))
+                if isolated is not None:
+                    isolated = isolated.convert("RGBA")
+                    if _has_outer_shadow_or_glow(layer):
+                        rendered = synthesize_outer_effects(isolated, layer)
+                        return rendered, "composite-effect", composite_error, expanded_bounds
+                    return isolated, "composite", composite_error, expanded_bounds
+        if bounds:
+            image = layer.composite(viewport=tuple(bounds))
+        else:
+            image = layer.composite()
         if image is not None:
             return image.convert("RGBA"), "composite", composite_error, bounds
     except Exception as exc:
@@ -291,31 +553,42 @@ def render_layer(
     return image.convert("RGBA"), "topil-fallback", composite_error, as_bounds(getattr(layer, "bbox", None))
 
 
-def write_h5(output: Path, width: int, height: int, layers: list[dict[str, Any]], text_mode: str, html_name: str) -> None:
-    html_layers: list[str] = []
-    for index, layer in enumerate(layers):
-        left, top, right, bottom = layer["bounds"]
-        text = layer.get("text")
-        alt = escape(text or "", quote=True)
-        common = (
-            f'data-layer="{escape(layer["name"], quote=True)}" data-kind="{layer["kind"]}" '
-            f'data-text="{alt}" style="--x:{left};--y:{top};--w:{right-left};--h:{bottom-top};'
-            f'--z:{index};--opacity:{1 if layer.get("rendered_opacity") else layer["opacity"] / 255:.4f};'
-            f'--text-align:{layer.get("text_align", "left")};'
-        )
-        if text_mode == "semantic" and text:
-            font_size = max(8, float(layer.get("font_size") or (bottom - top) * 0.78))
-            line_height = float(layer.get("line_height") or font_size)
-            text_class = "psd-text psd-paragraph" if layer.get("text_layout") == "paragraph" else "psd-text"
-            html_layers.append(
-                f'      <span class="{text_class}" {common}--font-size:{font_size};--line-height:{line_height};">{escape(text)}</span>'
-            )
-        else:
-            html_layers.append(
-                f'      <img class="psd-layer" src="{layer["asset"]}" alt="{alt}" {common}" />'
-            )
+def save_layer_asset(image: Any, assets_dir: Path, name: str, order: int, asset_format: str) -> tuple[str, str]:
+    """Save a rendered RGBA image in png/webp/auto format and return (relative_asset, format)."""
+    chosen = asset_format
+    if chosen == "auto":
+        w, h = image.size
+        alpha_min = image.getchannel("A").getextrema()[0] if image.mode == "RGBA" else 255
+        chosen = "webp" if (w >= 256 and h >= 256 and alpha_min == 255) else "png"
 
-    semantic_note = "" if text_mode == "raster" else " Text layers remain rasterized until their browser font metrics are verified."
+    if chosen == "webp":
+        filename = safe_filename(name, order, ext="webp")
+        target = assets_dir / filename
+        alpha_min = image.getchannel("A").getextrema()[0] if image.mode == "RGBA" else 255
+        if alpha_min == 255:
+            image.convert("RGB").save(target, "WEBP", quality=90, method=4)
+        else:
+            image.save(target, "WEBP", lossless=True, method=4)
+        return f"assets/{filename}", "webp"
+
+    filename = safe_filename(name, order, ext="png")
+    target = assets_dir / filename
+    image.save(target, "PNG", optimize=True)
+    return f"assets/{filename}", "png"
+
+
+def write_h5(
+    output: Path,
+    width: int,
+    height: int,
+    layers: list[dict[str, Any]],
+    text_mode: str,
+    html_name: str,
+    platform: str = "universal",
+) -> None:
+    html_layers = [render_standalone_layer_html(layer, index, text_mode) for index, layer in enumerate(layers)]
+    semantic_note = "" if text_mode == "raster" else " Eligible text layers use semantic HTML; effect/warped/rotated text stays rasterized."
+    manual_script = f"    <script>{MANUAL_LINE_BREAK_JS}</script>\n" if text_mode == "semantic" else ""
     html = f'''<!doctype html>
 <html lang="zh-CN">
   <head>
@@ -325,26 +598,24 @@ def write_h5(output: Path, width: int, height: int, layers: list[dict[str, Any]]
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <main class="preview" aria-label="PSD H5 preview">
-      <div class="psd-stage" style="--design-width:{width};--design-height:{height};">
+    <main class="psd-preview" aria-label="PSD H5 preview">
+      <div class="psd-stage">
 {chr(10).join(html_layers)}
       </div>
     </main>
-    <!-- Generated from real visible PSD leaf layers.{semantic_note} -->
+{manual_script}    <!-- Generated from real visible PSD leaf layers.{semantic_note} -->
   </body>
 </html>
 '''
-    css = f''':root {{ font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif; background: #f2f2f2; }}
-* {{ box-sizing: border-box; }}
-html, body {{ margin: 0; min-height: 100%; }}
-body {{ min-width: 320px; background: #f2f2f2; }}
-.preview {{ display: flex; justify-content: center; min-height: 100vh; }}
-.psd-stage {{ position: relative; width: min(100vw, calc(var(--design-width) * 1px)); aspect-ratio: var(--design-width) / var(--design-height); overflow: hidden; background: #fff; isolation: isolate; }}
-.psd-layer, .psd-text {{ position: absolute; display: block; left: calc(var(--x) * 100% / var(--design-width)); top: calc(var(--y) * 100% / var(--design-height)); width: calc(var(--w) * 100% / var(--design-width)); height: calc(var(--h) * 100% / var(--design-height)); z-index: var(--z); opacity: var(--opacity); user-select: none; -webkit-user-drag: none; }}
-.psd-text {{ overflow: visible; color: #3d3026; font-size: min(calc(var(--font-size) * 100vw / var(--design-width)), calc(var(--font-size) * 1px)); line-height: min(calc(var(--line-height) * 100vw / var(--design-width)), calc(var(--line-height) * 1px)); white-space: nowrap; }}
-.psd-paragraph {{ overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; text-align: var(--text-align, left); }}
-@media (min-width: 520px) {{ .preview {{ padding: 28px 0; }} .psd-stage {{ border-radius: 12px; box-shadow: 0 12px 40px rgba(34,24,14,.16); }} }}
-'''
+    css = build_stage_css(
+        width=width,
+        height=height,
+        max_stage_width=width,
+        min_viewport_width=1024 if platform == "pc" else 320,
+        center=True,
+        platform=platform,
+        prefix="psd",
+    )
     (output / html_name).write_text(html, encoding="utf-8")
     (output / "styles.css").write_text(css, encoding="utf-8")
 
@@ -368,31 +639,40 @@ def main() -> None:
         fail(f"could not open PSD: {exc}")
 
     width, height = map(int, psd.size)
-    context_image = None
+    color_mode = str(getattr(psd, "color_mode", "RGB"))
+    depth = int(getattr(psd, "depth", 8) or 8)
+    warnings: list[str] = []
+    if "RGB" not in color_mode.upper() and "GRAY" not in color_mode.upper():
+        warnings.append(f"PSD color mode is {color_mode}; browser sRGB colors may differ from Photoshop.")
+
     group_effects = [
-        {"name": str(getattr(layer, "name", "layer")), "path": list(path), "effects": [type(effect).__name__ for effect in getattr(layer, "effects", ()) or ()]}
-        for layer, visible, path in walk_layers(psd)
+        {"name": str(getattr(layer, "name", "layer")), "path": list(path), "effects": [type(effect).__name__ for effect in enabled_effects(layer)]}
+        for layer, visible, path, _ in walk_layers(psd)
         if visible and getattr(layer, "kind", None) == "group" and has_effects(layer)
     ]
     errors: list[dict[str, Any]] = []
-    if any(effect_padding(layer) > 0 for layer, visible, _ in walk_layers(psd) if visible and getattr(layer, "kind", None) != "group"):
-        try:
-            context_image = psd.composite().convert("RGBA")
-        except Exception as exc:
-            errors.append({"name": "__composite_context__", "reason": str(exc), "fatal": True})
     layers: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
     order = 0
-    for layer, visible, path in walk_layers(psd):
+    for layer, visible, path, clipped_children in walk_layers(psd):
         kind = str(getattr(layer, "kind", "unknown"))
-        if (kind == "group" and not has_effects(layer)) or (not visible and not args.include_hidden):
+        if kind == "group" and not has_effects(layer):
+            if visible:
+                group_bounds = as_bounds(getattr(layer, "bbox", None))
+                if group_bounds is not None:
+                    groups.append({
+                        "name": str(getattr(layer, "name", "group")),
+                        "path": list(path),
+                        "bounds": group_bounds,
+                    })
+            continue
+        if not visible and not args.include_hidden:
             continue
         bounds = as_bounds(getattr(layer, "bbox", None))
         if bounds is None:
             errors.append({"name": getattr(layer, "name", "layer"), "reason": "invalid bounds"})
             continue
         name = str(getattr(layer, "name", "layer"))
-        filename = safe_filename(name, order)
-        asset_path = assets_dir / filename
         record: dict[str, Any] = {
             "index": order,
             "name": name,
@@ -402,11 +682,20 @@ def main() -> None:
             "bounds": bounds,
             "opacity": int(getattr(layer, "opacity", 255) or 255),
             "rendered_opacity": True,
-            "asset": f"assets/{filename}",
             "asset_scope": "group-effect" if kind == "group" else "leaf",
         }
         if kind == "group":
             record["flatten_reason"] = "group-level-effect"
+        if clipped_children:
+            record["clipped_layers"] = [
+                {
+                    "name": str(getattr(child, "name", "layer")),
+                    "kind": str(getattr(child, "kind", "unknown")),
+                    "visible": bool(getattr(child, "visible", True)),
+                    **({"text": layer_text(child)} if layer_text(child) is not None else {}),
+                }
+                for child in clipped_children
+            ]
         try:
             record["blend_mode"] = str(getattr(layer, "blend_mode", "normal"))
         except Exception:
@@ -414,10 +703,7 @@ def main() -> None:
         record["clipping"] = bool(getattr(layer, "clipping", False))
         record["has_mask"] = getattr(layer, "mask", None) is not None
         record["has_vector_mask"] = getattr(layer, "vector_mask", None) is not None
-        try:
-            record["effects"] = [type(effect).__name__ for effect in getattr(layer, "effects", ()) or ()]
-        except Exception:
-            record["effects"] = []
+        record["effects"] = [type(effect).__name__ for effect in enabled_effects(layer)]
         record["effect_padding"] = effect_padding(layer)
         text = layer_text(layer)
         if text is not None:
@@ -432,23 +718,36 @@ def main() -> None:
                 record["font_style"] = styles[0].get("font_style", "normal")
                 record["letter_spacing"] = styles[0].get("letter_spacing", 0)
                 record["text_color"] = styles[0].get("color")
+                if styles[0].get("line_height") is not None:
+                    record["line_height"] = styles[0]["line_height"]
+                    record["line_height_source"] = styles[0].get("line_height_source", record.get("line_height_source"))
+            runs = text_runs(layer, text)
+            if len(runs) > 1:
+                record["text_runs"] = runs
+            eligible, reason = semantic_eligibility(record)
+            record["semantic_eligible"] = eligible
+            if reason:
+                record["semantic_ineligible_reason"] = reason
         try:
             image, render_mode, render_warning, rendered_bounds = render_layer(
                 layer,
                 psd,
                 (width, height),
-                context_image=context_image,
                 allow_render_fallback=args.allow_render_fallback,
             )
             if rendered_bounds:
                 record["bounds"] = rendered_bounds
             record["render_mode"] = render_mode
-            record["rendered_opacity"] = render_mode in ("composite", "composite-context")
+            record["rendered_opacity"] = render_mode in ("composite", "composite-context", "composite-effect")
             if render_warning:
                 record["render_warning"] = render_warning
             if render_mode == "topil-fallback" and has_effects(layer):
                 record["effect_fallback"] = True
-            image.save(asset_path, "PNG", optimize=True)
+            if text is not None:
+                record["psd_line_count"] = count_rendered_lines(image, record.get("font_size") or 16.0)
+            asset_rel, saved_format = save_layer_asset(image, assets_dir, name, order, args.asset_format)
+            record["asset"] = asset_rel
+            record["asset_format"] = saved_format
         except Exception as exc:
             record.pop("asset", None)
             errors.append({"name": name, "kind": kind, "bounds": bounds, "reason": str(exc), "fatal": has_effects(layer) and not args.allow_render_fallback})
@@ -457,29 +756,44 @@ def main() -> None:
         order += 1
 
     try:
-        preview_image = context_image if context_image is not None else psd.composite().convert("RGBA")
+        preview_image = psd.composite().convert("RGBA")
         preview_image.save(output / "preview.png", "PNG", optimize=True)
     except Exception as exc:
-        errors.append({"name": "__composite__", "reason": str(exc)})
+        try:
+            composite_banded(psd).save(output / "preview.png", "PNG", optimize=True)
+        except Exception:
+            errors.append({"name": "__composite__", "reason": str(exc)})
 
     manifest = {
         "source": str(source),
-        "canvas": {"width": width, "height": height},
+        "canvas": {"width": width, "height": height, "color_mode": color_mode, "depth": depth},
         "layer_count": len(layers),
+        "group_count": len(groups),
         "text_layer_count": sum(1 for layer in layers if "text" in layer),
         "text_mode": args.text_mode,
+        "asset_format": args.asset_format,
         "asset_policy": "visible-leaf-plus-group-effect-boundaries",
         "composite_dependencies": not args.allow_render_fallback,
         "effect_layer_count": sum(1 for layer in layers if layer.get("effects")),
         "effect_fallback_count": sum(1 for layer in layers if layer.get("effect_fallback")),
         "group_effect_count": len(group_effects),
         "group_effects": group_effects,
+        "groups": groups,
         "layers": layers,
+        "warnings": warnings,
         "errors": errors,
     }
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_h5(output, width, height, layers, args.text_mode, html_filename(source.stem))
-    print(json.dumps({"canvas": [width, height], "exported_layers": len(layers), "text_layers": manifest["text_layer_count"], "errors": len(errors), "effect_fallbacks": manifest["effect_fallback_count"], "output": str(output)}, ensure_ascii=False))
+    write_h5(output, width, height, layers, args.text_mode, html_filename(source.stem), platform=args.platform)
+    print(json.dumps({
+        "canvas": [width, height],
+        "exported_layers": len(layers),
+        "text_layers": manifest["text_layer_count"],
+        "errors": len(errors),
+        "warnings": len(warnings),
+        "effect_fallbacks": manifest["effect_fallback_count"],
+        "output": str(output),
+    }, ensure_ascii=False))
     if any(error.get("fatal") for error in errors):
         raise SystemExit(3)
 

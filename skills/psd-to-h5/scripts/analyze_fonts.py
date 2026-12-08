@@ -34,6 +34,10 @@ def print_report(flow_path: Path, scan: dict[str, Any], audit: dict[str, Any]) -
         print("required fonts:")
         for item in scan["required"]:
             print(f"  - {item['name']} (from: {', '.join(item['psds'])})")
+    if scan.get("hidden_required"):
+        print("hidden-layer fonts (non-blocking):")
+        for item in scan["hidden_required"]:
+            print(f"  - {item['name']} (hidden in: {', '.join(item['psds'])})")
     for item in audit["missing_mapping"]:
         suggested = item["suggested"]
         print(f"MISSING FONT MAPPING: {item['name']}")
@@ -59,13 +63,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("flow", type=Path)
     parser.add_argument("--update", action="store_true", help="Add a suggested project.fonts mapping for each newly discovered font")
+    parser.add_argument("--include-hidden", action="store_true", help="Include fonts from hidden text layers in required list")
     parser.add_argument("--strict", action="store_true", help="Return non-zero when any font mapping or source file is missing")
     args = parser.parse_args()
     flow_path = args.flow.expanduser().resolve()
     try:
         data = load_flow(flow_path)
         base_dir = flow_path.parent
-        scan = scan_psd_paths(flow_psd_paths(data, base_dir), base_dir)
+        scan = scan_psd_paths(flow_psd_paths(data, base_dir), base_dir, include_hidden=args.include_hidden)
         project = data.setdefault("project", {})
         if not isinstance(project, dict):
             raise RuntimeError("project must be an object")
@@ -77,10 +82,12 @@ def main() -> int:
                 configured.setdefault(item["name"], suggested_mapping(item["name"]))
             audit = audit_project_fonts(scan["required"], project, base_dir)
             data["_fontAudit"] = {
-                "说明": "由 analyze_fonts.py 根据 PSD 文本图层生成；字体文件补齐后重新运行构建审计。",
+                "说明": "由 analyze_fonts.py 根据可见 PSD 文本图层生成；字体文件补齐后重新运行构建审计。",
                 "required": scan["required"],
+                "hiddenRequired": scan.get("hidden_required", []),
                 "missingMapping": audit["missing_mapping"],
                 "missingSource": audit["missing_source"],
+                "scanErrors": scan["errors"],
             }
             flow_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         audit = audit_project_fonts(scan["required"], project, base_dir)

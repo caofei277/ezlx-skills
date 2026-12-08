@@ -16,11 +16,20 @@ def load_psd_image():
     return PSDImage
 
 
-def walk_layers(node: Any) -> Iterable[Any]:
+def walk_layers(node: Any, parent_visible: bool = True) -> Iterable[tuple[Any, bool]]:
+    """Yield (layer, effective_visibility) honoring group and clipping-base visibility."""
+    last_base_visible: bool | None = None
     for child in node:
-        yield child
+        is_clipping = bool(getattr(child, "clipping", False))
+        own_visible = bool(getattr(child, "visible", True))
+        if is_clipping and last_base_visible is not None:
+            visible = parent_visible and last_base_visible and own_visible
+        else:
+            visible = parent_visible and own_visible
+            last_base_visible = visible
+        yield child, visible
         if getattr(child, "kind", None) == "group":
-            yield from walk_layers(child)
+            yield from walk_layers(child, visible)
 
 
 def layer_font_names(layer: Any) -> set[str]:
@@ -54,9 +63,19 @@ def _display_path(path: Path, base_dir: Path | None) -> str:
     return str(path)
 
 
-def scan_psd_paths(paths: Iterable[Path], base_dir: Path | None = None) -> dict[str, Any]:
-    """Return exact font names and PSD sources, including hidden text layers."""
+def scan_psd_paths(
+    paths: Iterable[Path],
+    base_dir: Path | None = None,
+    include_hidden: bool = False,
+) -> dict[str, Any]:
+    """Return exact font names and PSD sources.
+
+    By default, `required` includes only fonts used on visible text layers so
+    hidden draft layers do not block builds; hidden-only fonts are reported in
+    `hidden_required`. Pass `include_hidden=True` to include all layers.
+    """
     required: dict[str, dict[str, Any]] = {}
+    hidden_only: dict[str, dict[str, Any]] = {}
     psds: list[str] = []
     errors: list[dict[str, str]] = []
     seen_paths: set[Path] = set()
@@ -73,18 +92,34 @@ def scan_psd_paths(paths: Iterable[Path], base_dir: Path | None = None) -> dict[
             continue
         try:
             psd = PSDImage.open(path)
-            names: set[str] = set()
-            for layer in walk_layers(psd):
-                names.update(layer_font_names(layer))
-            for name in sorted(names):
+            visible_names: set[str] = set()
+            hidden_names: set[str] = set()
+            for layer, visible in walk_layers(psd):
+                names = layer_font_names(layer)
+                if not names:
+                    continue
+                if visible or include_hidden:
+                    visible_names.update(names)
+                else:
+                    hidden_names.update(names)
+            for name in sorted(visible_names):
                 entry = required.setdefault(name, {"name": name, "psds": []})
+                if display_path not in entry["psds"]:
+                    entry["psds"].append(display_path)
+            for name in sorted(hidden_names - visible_names):
+                entry = hidden_only.setdefault(name, {"name": name, "psds": []})
                 if display_path not in entry["psds"]:
                     entry["psds"].append(display_path)
         except Exception as exc:
             errors.append({"psd": display_path, "reason": str(exc)})
+    # Remove any font from hidden_only if another PSD used it visibly.
+    for name in list(hidden_only):
+        if name in required:
+            del hidden_only[name]
     return {
         "psds": sorted(psds),
         "required": [required[name] for name in sorted(required)],
+        "hidden_required": [hidden_only[name] for name in sorted(hidden_only)],
         "errors": errors,
     }
 
@@ -137,7 +172,7 @@ def audit_project_fonts(required: list[dict[str, Any]], project: dict[str, Any],
             continue
         suffix = source.suffix.lower().lstrip(".")
         declared = str(mapping.get("format", "")).lower().lstrip(".")
-        if suffix in ("ttf", "otf") and declared in ("ttf", "otf") and suffix != declared:
+        if suffix in ("ttf", "otf", "ttc", "otc") and declared in ("ttf", "otf", "ttc", "otc") and suffix != declared:
             format_mismatches.append({
                 **item,
                 "file": source_value,

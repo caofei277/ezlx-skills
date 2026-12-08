@@ -15,6 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from font_audit import audit_project_fonts, flow_psd_paths, scan_psd_paths, suggested_mapping
+from render_common import (
+    build_stage_css,
+    infer_font_weight,
+    map_blend_mode,
+    sanitize_state_dir,
+    sanitize_stem,
+    semantic_eligibility,
+    url_path,
+)
 from validate_flow import validate_generated_contract
 
 
@@ -33,13 +42,8 @@ def normalize_key(value: str) -> str:
 
 
 def page_file_stem(title: Any, used: set[str]) -> str:
-    """Create a readable, deterministic HTML stem from a screen title."""
-    raw = str(title or "页面").strip()
-    stem = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "-", raw)
-    stem = re.sub(r"\s+", "-", stem)
-    stem = re.sub(r"-{2,}", "-", stem).strip(" .-_") or "页面"
-    if stem.lower() in {".", "..", "index"}:
-        stem = f"{stem}-page"
+    """Create a readable, URL-safe, deterministic HTML stem from a screen title."""
+    stem = sanitize_stem(title, fallback="页面", reserve_index=True)
     candidate = stem
     suffix = 2
     while candidate in used:
@@ -113,8 +117,49 @@ def state_element_specs(
     return inherited, "screen-transition-inferred"
 
 
-def layer_map(layers: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {layer["name"]: layer for layer in layers if isinstance(layer, dict) and layer.get("name")}
+def build_bounds_index(layers: list[dict[str, Any]], groups: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Index layers and visible groups by full PSD path and bare name (tracking collisions)."""
+    by_path: dict[str, list[int]] = {}
+    by_name: dict[str, list[list[int]]] = {}
+    for collection in (layers or [], groups or []):
+        for entry in collection:
+            if not isinstance(entry, dict):
+                continue
+            bounds = entry.get("bounds")
+            if not isinstance(bounds, list) or len(bounds) != 4:
+                continue
+            name = entry.get("name")
+            path = entry.get("path")
+            if isinstance(path, list) and path:
+                by_path["/".join(str(p) for p in path)] = bounds
+            if isinstance(name, str) and name:
+                by_name.setdefault(name, []).append(bounds)
+    return {"by_path": by_path, "by_name": by_name}
+
+
+def lookup_layer_bounds(
+    selector: Any,
+    primary: dict[str, Any],
+    fallback: dict[str, Any],
+    state_key: str,
+    element_id: str,
+    warnings: list[str],
+) -> list[int] | None:
+    """Resolve bounds by full path ('Group/Layer') or bare name across layers & groups."""
+    if not isinstance(selector, str) or not selector:
+        return None
+    for index in (primary, fallback):
+        if selector in index["by_path"]:
+            return index["by_path"][selector]
+        matches = index["by_name"].get(selector)
+        if matches:
+            if len(matches) > 1:
+                warnings.append(
+                    f"[{state_key}] element {element_id!r} matched {len(matches)} layers/groups named {selector!r}; "
+                    "using the top-most match (specify 'Group/Layer' path or explicit bounds to disambiguate)"
+                )
+            return matches[-1]
+    return None
 
 
 def resolve_layout(project: dict[str, Any], width: int) -> dict[str, Any]:
@@ -158,8 +203,6 @@ def page_layout_config(project: dict[str, Any], canvas_width: int) -> dict[str, 
     layout = config["layout"]
     configured_max = layout.get("maxStageWidth")
     project_width = project.get("designWidth")
-    # An explicit maxStageWidth is a deliberate display cap. The usual value
-    # is the project design width, which should follow each page's real canvas.
     if configured_max is None or configured_max == project_width:
         layout["maxStageWidth"] = canvas_width
     else:
@@ -361,17 +404,40 @@ def select_font_face(source: Path, source_name: str, mapping: dict[str, Any]) ->
     }
 
 
-def collect_font_text(states: dict[str, Any]) -> tuple[set[str], str]:
+def collect_font_text(states: dict[str, Any]) -> tuple[set[str], dict[str, str], str]:
+    """Collect required fonts and per-font character sets across all style runs."""
     required: set[str] = set()
-    text_parts: list[str] = []
+    per_font_chars: dict[str, set[str]] = {}
+    all_parts: list[str] = []
     for state in states.values():
         for layer in state.get("layers", []):
-            font_name = layer.get("font_family")
-            if layer.get("text"):
-                text_parts.append(str(layer["text"]))
-            if font_name:
-                required.add(str(font_name))
-    return required, "".join(text_parts)
+            layer_text = str(layer.get("text") or "")
+            if layer_text:
+                all_parts.append(layer_text)
+            runs = layer.get("text_runs") or []
+            if runs:
+                for run in runs:
+                    font_name = str(run.get("font_family") or layer.get("font_family") or "").strip()
+                    run_text = str(run.get("text") or "")
+                    if font_name:
+                        required.add(font_name)
+                        per_font_chars.setdefault(font_name, set()).update(run_text)
+            else:
+                font_name = str(layer.get("font_family") or "").strip()
+                if font_name:
+                    required.add(font_name)
+                    per_font_chars.setdefault(font_name, set()).update(layer_text)
+                for style in layer.get("text_styles") or []:
+                    s_font = str(style.get("font_family") or "").strip()
+                    if s_font:
+                        required.add(s_font)
+                        per_font_chars.setdefault(s_font, set()).update(layer_text)
+    all_text = "".join(all_parts)
+    per_font_text = {
+        name: "".join(sorted(chars)) if chars else (all_text or " ")
+        for name, chars in per_font_chars.items()
+    }
+    return required, per_font_text, all_text
 
 
 def subset_font(source: Path, destination: Path, text: str, flavor: str, font_number: int | None = None) -> None:
@@ -386,7 +452,7 @@ def subset_font(source: Path, destination: Path, text: str, flavor: str, font_nu
     options.name_IDs = [0, 1, 2, 3, 4, 5, 6, 16, 17]
     font = TTFont(str(source), fontNumber=font_number) if font_number is not None else TTFont(str(source))
     subsetter = subset.Subsetter(options=options)
-    subsetter.populate(text=text)
+    subsetter.populate(text=text or " ")
     subsetter.subset(font)
     destination.parent.mkdir(parents=True, exist_ok=True)
     font.save(str(destination))
@@ -394,7 +460,7 @@ def subset_font(source: Path, destination: Path, text: str, flavor: str, font_nu
 
 def build_fonts(flow_path: Path, output: Path, project: dict[str, Any], states: dict[str, Any]) -> dict[str, Any]:
     configured = project.get("fonts", {}) or {}
-    required, text = collect_font_text(states)
+    required, per_font_text, all_text = collect_font_text(states)
     bundled, bundled_audit = load_bundled_fallbacks(output)
     audit: dict[str, Any] = {
         "required": sorted(required),
@@ -419,7 +485,8 @@ def build_fonts(flow_path: Path, output: Path, project: dict[str, Any], states: 
             audit["missing"].append({"name": name, "file": source_value})
             continue
         css_family = str(mapping.get("cssFamily") or css_family_name(name))
-        category = infer_font_category(name, text, mapping.get("fallbackCategory"))
+        font_chars = per_font_text.get(name, all_text or " ")
+        category = infer_font_category(name, font_chars, mapping.get("fallbackCategory"))
         stem = css_family_name(name)
         woff2 = output_fonts / f"{stem}.woff2"
         woff = output_fonts / f"{stem}.woff"
@@ -427,8 +494,8 @@ def build_fonts(flow_path: Path, output: Path, project: dict[str, Any], states: 
             selection = select_font_face(source, name, mapping)
             audit["source_analysis"].append({"name": name, "file": str(source), **selection})
             font_number = selection["font_number"]
-            subset_font(source, woff2, text, "woff2", font_number)
-            subset_font(source, woff, text, "woff", font_number)
+            subset_font(source, woff2, font_chars, "woff2", font_number)
+            subset_font(source, woff, font_chars, "woff", font_number)
         except Exception as exc:
             audit["compression_errors"].append({"name": name, "file": str(source), "reason": str(exc)})
             continue
@@ -436,10 +503,11 @@ def build_fonts(flow_path: Path, output: Path, project: dict[str, Any], states: 
             "source_name": name,
             "family": css_family,
             "display_family": mapping.get("family", name),
-            "weight": int(mapping.get("weight", 500 if "Medium" in name else 700 if "Bold" in name else 400)),
+            "weight": infer_font_weight(name, override=mapping.get("weight")),
             "style": mapping.get("style", "italic" if "Italic" in name else "normal"),
             "woff2": (woff2.relative_to(output)).as_posix(),
             "woff": (woff.relative_to(output)).as_posix(),
+            "glyph_count": len(set(font_chars)),
             "fallback_category": category,
             "fallback_css_family": fallback_stack(bundled, category),
         }
@@ -450,7 +518,7 @@ def build_fonts(flow_path: Path, output: Path, project: dict[str, Any], states: 
             font_record["source_face_selection"] = selection["selection"]
         fonts[name] = font_record
         audit["generated"].append(font_record)
-    return {"fonts": fonts, "audit": audit, "text": text, "bundled": bundled}
+    return {"fonts": fonts, "audit": audit, "text": all_text, "bundled": bundled}
 
 
 def load_flow(path: Path) -> dict[str, Any]:
@@ -469,7 +537,7 @@ def load_flow(path: Path) -> dict[str, Any]:
 
 
 def prepare_font_config(flow_path: Path, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
-    """Discover PSD fonts and persist suggested mappings before any build work."""
+    """Discover visible PSD fonts and persist suggested mappings before build work."""
     project = data.setdefault("project", {})
     if not isinstance(project, dict):
         fail("project must be an object")
@@ -490,8 +558,9 @@ def prepare_font_config(flow_path: Path, data: dict[str, Any]) -> tuple[dict[str
     audit = audit_project_fonts(scan["required"], project, flow_path.parent)
     if added:
         data["_fontAudit"] = {
-            "说明": "由 build_flow.py 根据 PSD 文本图层自动补齐；用户必须把对应 TTF/OTF 放入 fonts/ 并确认 project.fonts 路径。",
+            "说明": "由 build_flow.py 根据可见 PSD 文本图层自动补齐；用户必须把对应 TTF/OTF 放入 fonts/ 并确认 project.fonts 路径。",
             "required": scan["required"],
+            "hiddenRequired": scan.get("hidden_required", []),
             "missingMapping": audit["missing_mapping"],
             "missingSource": audit["missing_source"],
             "scanErrors": scan["errors"],
@@ -509,76 +578,118 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
   const runtime = window.PSD_H5_FLOW;
   const stage = document.querySelector('.flow-stage');
   const title = document.querySelector('[data-flow-title]');
+  const baseHost = document.createElement('div');
+  baseHost.className = 'flow-base-layers';
+  const overlayHost = document.createElement('div');
+  overlayHost.className = 'flow-overlay-layers';
+  const hotspotHost = document.createElement('div');
+  hotspotHost.className = 'flow-hotspots';
+  stage.append(baseHost, overlayHost, hotspotHost);
+
   let current = runtime.initial;
+  let mountedBaseKey = null;
 
   function cssPosition(bounds) {
     const [left, top, right, bottom] = bounds;
     return `--x:${left};--y:${top};--w:${right - left};--h:${bottom - top};`;
   }
 
+  function createLayerNode(layer, zIndex) {
+    const isSemantic = (runtime.textMode || runtime.text_mode) === 'semantic'
+      && Boolean(layer.text)
+      && Boolean(layer.font_css_family)
+      && layer.semantic_eligible !== false;
+    const node = document.createElement(isSemantic ? 'span' : 'img');
+    const opacity = layer.rendered_opacity ? 1 : (layer.opacity / 255);
+    const blend = layer.css_blend_mode ? `mix-blend-mode:${layer.css_blend_mode};` : '';
+    node.dataset.layer = layer.name;
+    node.style.cssText = cssPosition(layer.bounds) + `--z:${zIndex};--opacity:${opacity};` + blend;
+
+    if (isSemantic) {
+      const fontSize = layer.font_size || 16;
+      const boxHeight = layer.bounds ? (layer.bounds[3] - layer.bounds[1]) : fontSize;
+      const isParagraph = layer.text_layout === 'paragraph' || boxHeight > fontSize * 1.4;
+      const cssLineHeight = isParagraph ? (layer.line_height || fontSize) : boxHeight;
+      const halfLeading = (isParagraph && cssLineHeight > fontSize) ? (cssLineHeight - fontSize) / 2 : 0;
+
+      node.className = isParagraph ? 'flow-text flow-paragraph' : 'flow-text';
+      node.style.fontFamily = layer.font_css_family;
+      node.style.setProperty('--font-size', String(fontSize));
+      node.style.setProperty('--line-height', String(cssLineHeight));
+      node.style.setProperty('--half-leading', String(halfLeading));
+      node.style.setProperty('--font-weight', String(layer.font_weight || 400));
+      node.style.setProperty('--font-style', layer.font_style || 'normal');
+      node.style.setProperty('--letter-spacing', (layer.letter_spacing || 0) + 'em');
+      node.style.setProperty('--color', layer.text_color || '#3d3026');
+      node.style.setProperty('--text-align', layer.text_align || 'left');
+      node.style.setProperty('--first-line-indent', String(layer.first_line_indent || 0));
+      node.style.setProperty('--start-indent', String(layer.start_indent || 0));
+      node.style.setProperty('--end-indent', String(layer.end_indent || 0));
+
+      const runs = Array.isArray(layer.text_runs) ? layer.text_runs : [];
+      if (runs.length > 1) {
+        for (const run of runs) {
+          const span = document.createElement('span');
+          span.className = 'flow-run';
+          span.textContent = String(run.text || '').replace(/\\r/g, '\\n');
+          if (run.font_css_family) span.style.fontFamily = run.font_css_family;
+          if (run.font_size != null) span.style.setProperty('--font-size', String(run.font_size));
+          if (run.font_weight != null) span.style.setProperty('--font-weight', String(run.font_weight));
+          if (run.font_style) span.style.setProperty('--font-style', run.font_style);
+          if (run.letter_spacing != null) span.style.setProperty('--letter-spacing', run.letter_spacing + 'em');
+          if (run.color) span.style.setProperty('--color', run.color);
+          node.append(span);
+        }
+      } else {
+        node.textContent = String(layer.text).replace(/\\r/g, '\\n');
+      }
+
+      if (layer.psd_line_count > 0 && layer.text && layer.text.indexOf('\\r') !== -1) {
+        const segCount = layer.text.split('\\r').length;
+        if (layer.psd_line_count === segCount) {
+          node.dataset.fixManualLines = String(layer.psd_line_count);
+        }
+      }
+    } else {
+      node.className = 'flow-layer';
+      node.alt = layer.text || '';
+      node.decoding = 'async';
+      node.src = layer.asset_url || layer.asset;
+    }
+    return node;
+  }
+
+  function mountLayers(host, layers, zOffset) {
+    const fragment = document.createDocumentFragment();
+    layers.forEach((layer, index) => {
+      fragment.append(createLayerNode(layer, zOffset + index));
+    });
+    host.replaceChildren(fragment);
+  }
+
   function render(stateKey) {
     const state = runtime.states[stateKey];
     if (!state) return;
     current = stateKey;
-    stage.replaceChildren();
     stage.dataset.state = stateKey;
-    const base = state.mode === 'overlay' ? runtime.states[state.base] : null;
-    const layers = base ? [...base.layers, ...state.layers] : state.layers;
-    layers.forEach((layer, index) => {
-      const useText = (runtime.textMode || runtime.text_mode) === 'semantic' && layer.text && layer.font_css_family;
-      const node = document.createElement(useText ? 'span' : 'img');
-      node.className = useText
-        ? (layer.text_layout === 'paragraph' ? 'flow-text flow-paragraph' : 'flow-text')
-        : 'flow-layer';
-      node.alt = layer.text || '';
-      node.dataset.layer = layer.name;
-      node.style.cssText = cssPosition(layer.bounds) + '--z:' + index + ';--opacity:' + (layer.rendered_opacity ? 1 : layer.opacity / 255) + ';';
-      if (useText) {
-        const textContent = String(layer.text).replace(/\\r/g, '\\n');
-        node.textContent = textContent;
-        node.style.fontFamily = layer.font_css_family;
-        node.style.fontSize = 'min(calc(' + (layer.font_size || 16) + ' * 100vw / ' + runtime.canvas.width + '), calc(' + (layer.font_size || 16) + 'px))';
-        const fontSize = layer.font_size || 16;
-        const boxHeight = layer.bounds ? layer.bounds[3] - layer.bounds[1] : fontSize;
-        // PSD sometimes marks wrapped multi-line text as single-line; detect by box height.
-        const isParagraph = layer.text_layout === 'paragraph' || boxHeight > fontSize * 1.4;
-        // PSD leading is baseline-to-baseline spacing; CSS line-height is the line box height.
-        // For single-line text the PSD bounds box is the exact glyph box, so use its
-        // height as line-height to keep glyphs starting at the box top.
-        // For paragraph text keep the PSD leading for line spacing but compensate the
-        // first-line half-leading offset so the first line starts at the box top.
-        const cssLineHeight = isParagraph ? (layer.line_height || fontSize) : boxHeight;
-        node.style.lineHeight = 'min(calc(' + cssLineHeight + ' * 100vw / ' + runtime.canvas.width + '), calc(' + cssLineHeight + 'px))';
-        if (isParagraph && cssLineHeight > fontSize) {
-          const halfLeading = (cssLineHeight - fontSize) / 2;
-          node.style.marginTop = 'min(calc(-' + halfLeading + ' * 100vw / ' + runtime.canvas.width + '), calc(-' + halfLeading + 'px))';
-        }
-        node.style.fontWeight = String(layer.font_weight || 400);
-        node.style.fontStyle = layer.font_style || 'normal';
-        node.style.letterSpacing = (layer.letter_spacing || 0) + 'em';
-        node.style.color = layer.text_color || '#3d3026';
-        node.style.textAlign = layer.text_align || 'left';
-        node.style.textIndent = 'min(calc(' + (layer.first_line_indent || 0) + ' * 100vw / ' + runtime.canvas.width + '), calc(' + (layer.first_line_indent || 0) + 'px))';
-        node.style.paddingLeft = 'min(calc(' + (layer.start_indent || 0) + ' * 100vw / ' + runtime.canvas.width + '), calc(' + (layer.start_indent || 0) + 'px))';
-        node.style.paddingRight = 'min(calc(' + (layer.end_indent || 0) + ' * 100vw / ' + runtime.canvas.width + '), calc(' + (layer.end_indent || 0) + 'px))';
-        node.style.whiteSpace = isParagraph ? 'pre-wrap' : 'nowrap';
-        node.style.overflowWrap = isParagraph ? 'anywhere' : 'normal';
-        node.style.overflow = 'visible';
-        // Manual line breaks (\\r) rendered with pre-wrap can gain an extra wrapped
-        // line when the browser font is slightly wider than the PSD font and a line
-        // exactly fills the box width. Only for manual-break texts (psd_line_count
-        // equals the segment count): count real rendered line boxes after the node is
-        // in the DOM and switch to pre if there are more than the PSD line count.
-        if (layer.psd_line_count > 0 && layer.text && layer.text.indexOf('\\r') !== -1) {
-          const segCount = layer.text.split('\\r').length;
-          if (layer.psd_line_count === segCount) {
-            node.dataset.fixManualLines = String(layer.psd_line_count);          }
-        }
-      } else {
-        node.src = layer.asset;
-      }
-      stage.append(node);
-    });
+
+    const isOverlay = state.mode === 'overlay';
+    const baseKey = isOverlay ? (state.base || runtime.initial) : stateKey;
+    const baseState = runtime.states[baseKey];
+
+    // Keep base-page DOM nodes mounted across overlay open/close to prevent flicker.
+    if (mountedBaseKey !== baseKey) {
+      mountLayers(baseHost, baseState ? baseState.layers : [], 0);
+      mountedBaseKey = baseKey;
+    }
+    if (isOverlay) {
+      const zOffset = baseState ? baseState.layers.length : 0;
+      mountLayers(overlayHost, state.layers, zOffset);
+    } else {
+      overlayHost.replaceChildren();
+    }
+
+    const hsFragment = document.createDocumentFragment();
     for (const element of state.elements) {
       const button = document.createElement('button');
       button.className = 'flow-hotspot';
@@ -587,17 +698,14 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
       button.dataset.trigger = element.id;
       button.style.cssText = cssPosition(element.bounds);
       button.addEventListener('click', () => transition(element.id));
-      stage.append(button);
+      hsFragment.append(button);
     }
+    hotspotHost.replaceChildren(hsFragment);
+
     title.textContent = state.title || runtime.page.title || stateKey;
     fixManualLineBreaks();
   }
 
-  // Manual line breaks (\\r) rendered with pre-wrap can gain an extra wrapped line
-  // when the browser font is slightly wider than the PSD font and a line exactly
-  // fills the box width. Only for manual-break texts (psd_line_count equals the
-  // segment count): count real rendered line boxes after fonts are ready and switch
-  // to pre if there are more lines than the PSD line count.
   function fixManualLineBreaks() {
     for (const node of stage.querySelectorAll('.flow-text[data-fix-manual-lines]')) {
       const expected = Number(node.dataset.fixManualLines);
@@ -606,10 +714,9 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
       const rects = Array.from(range.getClientRects()).filter(r => r.width > 1);
       if (rects.length > expected) {
         node.style.whiteSpace = 'pre';
-        // The PSD renderer ignores trailing whitespace on each line, but pre
-        // preserves it and inflates the line width. Trim trailing spaces per
-        // line so rendered width matches the PSD line width.
-        node.textContent = node.textContent.split('\\n').map(s => s.trimEnd()).join('\\n');
+        if (node.children.length === 0) {
+          node.textContent = node.textContent.split('\\n').map(s => s.trimEnd()).join('\\n');
+        }
       }
     }
   }
@@ -645,11 +752,11 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
     width = runtime["canvas"]["width"]
     height = runtime["canvas"]["height"]
     layout = runtime["layout"]
-    justify_content = "center" if layout["center"] else "flex-start"
     font_faces = []
 
     def css_font_url(path: str) -> str:
-        return Path(os.path.relpath(output_root / path, page_dir)).as_posix()
+        rel = Path(os.path.relpath(output_root / path, page_dir)).as_posix()
+        return url_path(rel)
 
     for font in runtime.get("fonts", {}).values():
         font_faces.append(
@@ -672,25 +779,21 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
                 "}"
             )
     font_face_css = "\n".join(font_faces)
-    (page_dir / "styles.css").write_text(
-        f"""{font_face_css}
-:root {{ font-family: \"PSD_Fallback_SourceHanSansCN\", \"PSD_Fallback_Roboto\", -apple-system, BlinkMacSystemFont, \"Helvetica Neue\", \"PingFang SC\", sans-serif; background:#f2f2f2; }}
-* {{ box-sizing:border-box; }}
-html,body {{ margin:0; min-height:100%; }}
-body {{ min-width:{layout["minViewportWidth"]}px; background:#f2f2f2; }}
-.flow-preview {{ display:flex; justify-content:{justify_content}; min-height:100vh; }}
-.flow-stage {{ position:relative; width:min(100vw, {layout["maxStageWidth"]}px); aspect-ratio:{width}/{height}; overflow:hidden; background:#fff; isolation:isolate; align-self:flex-start; }}
-.flow-layer {{ position:absolute; display:block; left:calc(var(--x) * 100% / {width}); top:calc(var(--y) * 100% / {height}); width:calc(var(--w) * 100% / {width}); height:calc(var(--h) * 100% / {height}); z-index:var(--z); opacity:var(--opacity); user-select:none; -webkit-user-drag:none; }}
-.flow-text {{ position:absolute; display:block; left:calc(var(--x) * 100% / {width}); top:calc(var(--y) * 100% / {height}); width:calc(var(--w) * 100% / {width}); height:calc(var(--h) * 100% / {height}); z-index:var(--z); opacity:var(--opacity); overflow:visible; line-height:1; white-space:nowrap; user-select:none; }}
-.flow-paragraph {{ overflow:visible; white-space:pre-wrap; overflow-wrap:anywhere; }}
-.flow-hotspot {{ position:absolute; left:calc(var(--x) * 100% / {width}); top:calc(var(--y) * 100% / {height}); width:calc(var(--w) * 100% / {width}); height:calc(var(--h) * 100% / {height}); z-index:10000; border:0; background:transparent; cursor:pointer; }}
-.flow-hotspot:focus-visible {{ outline:2px solid #c88735; outline-offset:-2px; border-radius:8px; }}
-.sr-only {{ position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }}
-@media (min-width:520px) {{ .flow-preview {{ padding:28px 0; }} .flow-stage {{ border-radius:12px; box-shadow:0 12px 40px rgba(34,24,14,.16); }} }}
-""",
-        encoding="utf-8",
+    css = build_stage_css(
+        width=width,
+        height=height,
+        max_stage_width=layout["maxStageWidth"],
+        min_viewport_width=layout["minViewportWidth"],
+        center=layout["center"],
+        platform=layout["platform"],
+        prefix="flow",
+        font_face_css=font_face_css,
+        root_font_family='"PSD_Fallback_SourceHanSansCN", "PSD_Fallback_Roboto", -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif',
+        include_hotspot=True,
     )
+    (page_dir / "styles.css").write_text(css, encoding="utf-8")
     page_title = html.escape(str(runtime.get("page", {}).get("title") or "PSD H5 Page"), quote=True)
+    asset_dir_url = url_path(page_dir.name)
     html_path.write_text(
         f"""<!doctype html>
 <html lang="zh-CN">
@@ -698,15 +801,15 @@ body {{ min-width:{layout["minViewportWidth"]}px; background:#f2f2f2; }}
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>{page_title}</title>
-    <link rel="stylesheet" href="./{page_dir.name}/styles.css" />
+    <link rel="stylesheet" href="./{asset_dir_url}/styles.css" />
   </head>
   <body>
     <main class="flow-preview" aria-label="PSD H5 page preview">
       <span class="sr-only" data-flow-title aria-live="polite"></span>
       <div class="flow-stage"></div>
     </main>
-    <script src="./{page_dir.name}/flow-runtime.js"></script>
-    <script src="./{page_dir.name}/app.js"></script>
+    <script src="./{asset_dir_url}/flow-runtime.js"></script>
+    <script src="./{asset_dir_url}/app.js"></script>
   </body>
 </html>
 """,
@@ -720,19 +823,13 @@ def page_runtime(
     page_info: dict[str, str],
     screens: dict[str, dict[str, str]],
     transitions: list[dict[str, Any]],
+    project_config: dict[str, Any],
     canvas: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Project the global build records into one screen-local runtime.
-
-    `canvas` defaults to the screen's own default-state canvas recorded from
-    the PSD manifest, so pages with different design heights (for example a
-    750x3230 home page next to 750x1630 profile pages) each keep their own
-    stage aspect ratio and layer percentages. Falls back to the global canvas
-    when the state manifest did not record one.
-    """
+    """Project the global build records into one screen-local runtime."""
     if canvas is None:
         canvas = runtime.get("state_canvas", {}).get(f"{screen_id}:default") or runtime["canvas"]
-    layout = resolve_layout(page_layout_config(runtime.get("_project_config", {}), canvas["width"]), canvas["width"])
+    layout = resolve_layout(page_layout_config(project_config, canvas["width"]), canvas["width"])
     prefix = f"{screen_id}:"
     states: dict[str, Any] = {}
     for key, state in runtime["states"].items():
@@ -770,7 +867,7 @@ def page_runtime(
             "navigation": "cross-page",
             "target_screen": target_screen,
             "target_state": target_state,
-            "href": target["html"],
+            "href": url_path(target["html"]),
         })
 
     return {
@@ -818,6 +915,53 @@ def validate_screen_canvases(
                 )
 
 
+def attach_layer_font_stack(
+    layer: dict[str, Any],
+    fonts: dict[str, Any],
+    bundled: dict[str, Any],
+    project_fonts: dict[str, Any],
+) -> None:
+    """Attach exact-first CSS font stack to both top-level text layer and multi-style runs."""
+    def resolve_stack(font_name: Any, sample_text: Any) -> tuple[str, str, bool]:
+        exact = fonts.get(font_name)
+        if exact:
+            return exact["css_stack"], exact["fallback_category"], False
+        mapping = project_fonts.get(font_name, {})
+        category = infer_font_category(
+            font_name,
+            sample_text,
+            mapping.get("fallbackCategory") if isinstance(mapping, dict) else None,
+        )
+        return fallback_stack(bundled, category), category, True
+
+    font_name = layer.get("font_family")
+    exact = fonts.get(font_name)
+    if exact:
+        layer["font_css_family"] = exact["css_stack"]
+        layer["font_fallback_category"] = exact["fallback_category"]
+        layer["font_fallback_available"] = True
+        layer["font_fallback_used"] = False
+        layer["font_stack_policy"] = "exact-first-with-bundled-fallback-always"
+        # Match registered @font-face weight unless faux-bold explicitly overrides it.
+        if layer.get("font_weight") != exact["weight"]:
+            layer["font_weight"] = exact["weight"]
+    elif layer.get("text"):
+        stack, category, _ = resolve_stack(font_name, layer.get("text"))
+        layer["font_css_family"] = stack
+        layer["font_fallback_category"] = category
+        layer["font_fallback_available"] = bool(bundled)
+        layer["font_fallback_used"] = True
+        layer["font_fallback_reason"] = "PSD 原字体未成功生成，使用内置兜底字体"
+        layer["font_stack_policy"] = "bundled-fallback-with-system-fallback"
+
+    for run in layer.get("text_runs") or []:
+        r_font = run.get("font_family") or font_name
+        stack, _, used_fallback = resolve_stack(r_font, run.get("text") or layer.get("text"))
+        run["font_css_family"] = stack
+        if not used_fallback and r_font in fonts:
+            run["font_weight"] = fonts[r_font]["weight"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("flow", type=Path)
@@ -832,6 +976,9 @@ def main() -> None:
         for name in added_fonts:
             print(f"  - {name}: {data['project']['fonts'][name]['file']}", file=sys.stderr)
     project = data.get("project", {})
+    asset_format = str(project.get("assetFormat", "png"))
+    if asset_format not in ("png", "webp", "auto"):
+        fail("project.assetFormat must be png, webp, or auto")
     output = (flow_path.parent / project.get("outputDir", "output")).resolve()
     if output.exists() and any(output.iterdir()) and not args.force:
         fail(f"output is not empty: {output}; pass --force to regenerate")
@@ -840,6 +987,11 @@ def main() -> None:
     exporter = Path(__file__).with_name("export_psd.py")
     screens = data.get("screens", [])
     screen_files = page_file_map(screens)
+    project_config = {
+        "platform": project.get("platform", "universal"),
+        "layout": project.get("layout", {}),
+        "designWidth": project.get("designWidth", 750),
+    }
     runtime: dict[str, Any] = {
         "canvas": {"width": int(project.get("designWidth", 750)), "height": int(project.get("designHeight", 1630))},
         "initial": "",
@@ -847,18 +999,15 @@ def main() -> None:
         "pages": screen_files,
         "transitions": [],
         "text_mode": "raster",
+        "asset_format": asset_format,
         "fonts": {},
         "font_audit": {},
+        "state_canvas": {},
     }
     runtime["layout"] = resolve_layout(project, runtime["canvas"]["width"])
-    runtime["_project_config"] = {
-        "platform": project.get("platform", "universal"),
-        "layout": project.get("layout", {}),
-        "designWidth": project.get("designWidth", 750),
-    }
-    runtime["state_canvas"] = {}
     trigger_index = transition_trigger_index(data.get("transitions", []))
     interaction_gaps: list[dict[str, str]] = []
+    lookup_warnings: list[str] = []
     state_specs: list[tuple[str, str, str, str, dict[str, Any]]] = []
     for screen in screens:
         screen_id = screen["id"]
@@ -871,36 +1020,60 @@ def main() -> None:
         fail("flow.json must contain at least one screen")
     runtime["initial"] = f"{state_specs[0][0]}:default"
 
+    used_state_dirs: dict[str, set[str]] = {}
+    state_bounds_indexes: dict[str, dict[str, Any]] = {}
+
     for screen_id, state_id, psd_rel, mode, spec in state_specs:
         source = (flow_path.parent / psd_rel).resolve()
         if not source.is_file():
             fail(f"missing PSD: {psd_rel}")
         page_dir = output / screen_files[screen_id]["asset_dir"]
-        state_dir = page_dir / state_id
-        command = [sys.executable, str(exporter), str(source), str(state_dir)]
+        screen_used = used_state_dirs.setdefault(screen_id, set())
+        state_dir_name = "default" if state_id == "default" else sanitize_state_dir(state_id, screen_used)
+        if state_id == "default":
+            screen_used.add("default")
+        state_dir = page_dir / state_dir_name
+        command = [
+            sys.executable,
+            str(exporter),
+            str(source),
+            str(state_dir),
+            "--format",
+            asset_format,
+            "--platform",
+            project_config["platform"],
+        ]
         if args.force:
             command.append("--force")
         subprocess.run(command, check=True)
         manifest = json.loads((state_dir / "manifest.json").read_text(encoding="utf-8"))
-        layer_by_name = layer_map(manifest.get("layers", []))
+        key = f"{screen_id}:{state_id}"
+        current_index = build_bounds_index(manifest.get("layers", []), manifest.get("groups", []))
+        state_bounds_indexes[key] = current_index
         base_key = normalize_key(spec.get("base", screen_id)) if mode == "overlay" else ""
-        base_layer_by_name = layer_map(runtime["states"].get(base_key, {}).get("layers", []))
+        base_index = state_bounds_indexes.get(base_key, {"by_path": {}, "by_name": {}})
+
         elements: list[dict[str, Any]] = []
         element_specs, element_source = state_element_specs(
             spec.get("screen", spec) if isinstance(spec.get("screen", spec), dict) else {},
             spec,
             mode,
-            f"{screen_id}:{state_id}",
+            key,
             trigger_index,
         )
         for element in element_specs:
             if not isinstance(element, dict) or not element.get("id"):
                 continue
             bounds = element.get("bounds")
-            if not bounds and element.get("layer") in layer_by_name:
-                bounds = layer_by_name[element["layer"]].get("bounds")
-            if not bounds and element.get("layer") in base_layer_by_name:
-                bounds = base_layer_by_name[element["layer"]].get("bounds")
+            if not bounds and element.get("layer"):
+                bounds = lookup_layer_bounds(
+                    element["layer"],
+                    current_index,
+                    base_index,
+                    key,
+                    element["id"],
+                    lookup_warnings,
+                )
             if not isinstance(bounds, list) or len(bounds) != 4:
                 continue
             elements.append({
@@ -910,14 +1083,13 @@ def main() -> None:
                 "source": element_source,
             })
         element_ids = {element["id"] for element in elements}
-        for trigger in sorted(trigger_index.get(f"{screen_id}:{state_id}", set())):
+        for trigger in sorted(trigger_index.get(key, set())):
             if trigger not in element_ids:
                 interaction_gaps.append({
-                    "state": f"{screen_id}:{state_id}",
+                    "state": key,
                     "trigger": trigger,
                     "reason": "transition has no element with resolvable bounds",
                 })
-        key = f"{screen_id}:{state_id}"
         layers = []
         for layer in manifest.get("layers", []):
             if mode == "overlay" and layer_matches_exclusion(layer, spec.get("excludeLayers", [])):
@@ -925,7 +1097,21 @@ def main() -> None:
             asset = layer.get("asset")
             if not asset:
                 continue
-            layers.append({**layer, "asset": (state_dir / asset).relative_to(output).as_posix()})
+            rel_asset = (state_dir / asset).relative_to(output).as_posix()
+            enriched = {
+                **layer,
+                "asset": rel_asset,
+                "asset_url": url_path(rel_asset),
+            }
+            blend = map_blend_mode(layer.get("blend_mode"))
+            if blend:
+                enriched["css_blend_mode"] = blend
+            if "text" in enriched and "semantic_eligible" not in enriched:
+                eligible, reason = semantic_eligibility(enriched)
+                enriched["semantic_eligible"] = eligible
+                if reason:
+                    enriched["semantic_ineligible_reason"] = reason
+            layers.append(enriched)
         state_record = {
             "title": spec.get("description", key),
             "mode": mode,
@@ -949,16 +1135,15 @@ def main() -> None:
     runtime["fallback_fonts"] = font_result["bundled"]
     runtime["font_stack_policy"] = "exact-first-with-bundled-fallback-always"
     runtime["font_audit"] = font_result["audit"]
-    try:
-        runtime["font_audit"]["psd_required"] = font_scan["required"]
-        runtime["font_audit"]["missing_mapping"] = source_audit["missing_mapping"]
-        runtime["font_audit"]["missing_source"] = source_audit["missing_source"]
-        runtime["font_audit"]["format_mismatches"] = source_audit.get("format_mismatches", [])
-        runtime["font_audit"]["scan_errors"] = font_scan["errors"]
-        runtime["font_audit"]["unconfigured"] = [item["name"] for item in source_audit["missing_mapping"]]
-        runtime["font_audit"]["missing"] = source_audit["missing_source"]
-    except RuntimeError as exc:
-        runtime["font_audit"]["scan_errors"] = [{"reason": str(exc)}]
+    runtime["font_audit"]["psd_required"] = font_scan["required"]
+    runtime["font_audit"]["hidden_required"] = font_scan.get("hidden_required", [])
+    runtime["font_audit"]["missing_mapping"] = source_audit["missing_mapping"]
+    runtime["font_audit"]["missing_source"] = source_audit["missing_source"]
+    runtime["font_audit"]["format_mismatches"] = source_audit.get("format_mismatches", [])
+    runtime["font_audit"]["scan_errors"] = font_scan["errors"]
+    runtime["font_audit"]["unconfigured"] = [item["name"] for item in source_audit["missing_mapping"]]
+    runtime["font_audit"]["missing"] = source_audit["missing_source"]
+
     requested_text_mode = project.get("textMode", "raster")
     font_blockers = bool(
         font_result["audit"]["missing"]
@@ -968,28 +1153,10 @@ def main() -> None:
     can_use_semantic = requested_text_mode == "semantic" and (not font_blockers or args.allow_missing_fonts)
     runtime["text_mode"] = "semantic" if can_use_semantic else "raster"
     runtime["semantic_font_fallback"] = bool(font_blockers and args.allow_missing_fonts and can_use_semantic)
+    project_fonts = project.get("fonts", {}) or {}
     for state in runtime["states"].values():
         for layer in state["layers"]:
-            font = runtime["fonts"].get(layer.get("font_family"))
-            if font:
-                layer["font_css_family"] = font["css_stack"]
-                layer["font_fallback_category"] = font["fallback_category"]
-                layer["font_fallback_available"] = True
-                layer["font_fallback_used"] = False
-                layer["font_stack_policy"] = "exact-first-with-bundled-fallback-always"
-            elif layer.get("text"):
-                mapping = project.get("fonts", {}).get(layer.get("font_family"), {})
-                category = infer_font_category(
-                    layer.get("font_family"),
-                    layer.get("text"),
-                    mapping.get("fallbackCategory") if isinstance(mapping, dict) else None,
-                )
-                layer["font_css_family"] = fallback_stack(font_result["bundled"], category)
-                layer["font_fallback_category"] = category
-                layer["font_fallback_available"] = bool(font_result["bundled"])
-                layer["font_fallback_used"] = True
-                layer["font_fallback_reason"] = "PSD 原字体未成功生成，使用内置兜底字体"
-                layer["font_stack_policy"] = "bundled-fallback-with-system-fallback"
+            attach_layer_font_stack(layer, runtime["fonts"], font_result["bundled"], project_fonts)
 
     for transition in data.get("transitions", []):
         if not all(isinstance(transition.get(key), str) for key in ("from", "trigger", "to")):
@@ -1003,6 +1170,7 @@ def main() -> None:
 
     (output / "font-audit.json").write_text(json.dumps(runtime["font_audit"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     runtime["interaction_gaps"] = interaction_gaps
+    runtime["layer_lookup_warnings"] = lookup_warnings
     runtime["initial_html"] = screen_files[screens[0]["id"]]["html"]
     (output / "flow-build.json").write_text(json.dumps(runtime, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for screen in screens:
@@ -1010,11 +1178,21 @@ def main() -> None:
         page_info = screen_files[screen_id]
         page_dir = output / page_info["asset_dir"]
         page_dir.mkdir(parents=True, exist_ok=True)
-        local_runtime = page_runtime(runtime, screen_id, page_info, screen_files, data.get("transitions", []))
+        local_runtime = page_runtime(
+            runtime,
+            screen_id,
+            page_info,
+            screen_files,
+            data.get("transitions", []),
+            project_config,
+        )
         local_runtime["interaction_gaps"] = [
             gap for gap in interaction_gaps if gap.get("state", "").startswith(f"{screen_id}:")
         ]
         write_runtime(page_dir, local_runtime, output / page_info["html"], output)
+
+    for warning in lookup_warnings:
+        print(f"[psd-to-h5] warning: {warning}", file=sys.stderr)
     font_gaps = [item["name"] for item in runtime["font_audit"].get("missing_mapping", [])]
     font_gaps += [item["name"] for item in runtime["font_audit"].get("missing_source", [])]
     font_build_errors = [item["name"] for item in runtime["font_audit"].get("compression_errors", []) if item.get("name")]
@@ -1034,10 +1212,13 @@ def main() -> None:
         "states": len(runtime["states"]),
         "transitions": len(runtime["transitions"]),
         "text_mode": runtime["text_mode"],
+        "asset_format": asset_format,
         "missing_fonts": font_failures,
+        "hidden_fonts": [item["name"] for item in font_scan.get("hidden_required", [])],
         "missing_font_mappings": runtime["font_audit"].get("unconfigured", []),
         "font_compression_errors": runtime["font_audit"].get("compression_errors", []),
         "interaction_gaps": interaction_gaps,
+        "lookup_warnings": lookup_warnings,
     }, ensure_ascii=False))
     if interaction_gaps:
         print("[psd-to-h5] build stopped: add overlay elements or resolvable screen elements for every transition trigger.", file=sys.stderr)

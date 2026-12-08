@@ -2,33 +2,28 @@
 
 ## Reliable Cases
 
-Layered UI screens with a known mobile canvas, ordinary text layers, transparent icons, flat shapes, and simple groups usually convert well. Exporting each visible leaf layer retains the original pixels while keeping the HTML layout responsive.
+Layered UI screens with a known canvas, ordinary or multi-style text layers, transparent icons, flat/gradient shapes, clipping masks, blend modes, and simple groups convert reliably while keeping responsive stage fidelity.
 
 ## Risky Cases
 
-- Smart objects may expose only a rendered thumbnail instead of their editable source.
-- Photoshop-only blend modes, filters, layer effects, and adjustment layers may not render identically through `psd-tools`.
-- Shape layers with gradients, vector masks, ColorOverlay, or other layer effects require `psd-tools[composite]`; the exporter now fails instead of silently using `topil()` for an effect-bearing layer.
-- Missing fonts make semantic text differ even when the text content is correct.
-- A `.ttf` or `.otf` filename may contain a TTC/OTC font collection. The builder must inspect the file signature and collection faces instead of assuming one face from the extension; otherwise a valid source can incorrectly fall back to raster text.
-- The skill bundles subsetted Source Han Sans CN, PingFang SC, Roboto, and Arvo as local project fonts. They are always emitted and ordered by CJK, Latin, or serif category after the exact PSD font and before system fonts in every semantic layer's CSS `font-family`. They improve network/runtime resilience but cannot reproduce the metrics of a missing PSD font and never clear the missing-font audit.
-- PSD text layer bounds are often visible glyph bounds rather than a generous CSS text box. Semantic single-line text must therefore disable automatic wrapping and local clipping; otherwise a small font-metric difference at the design width becomes truncated characters after responsive scaling.
-- Clipping masks and inherited group visibility can produce blank or duplicated exports if the layer tree is flattened incorrectly.
-- Groups are structural containers, not general export assets. A group is allowed as a raster boundary only when the PSD itself puts a layer effect on that group; flattening a tabbar, menu, card, or dialog group merely to match a screenshot destroys independent text and interaction boundaries.
-- Hidden layers should be omitted from the page but preserved in the manifest only when `--include-hidden` is requested.
+- **Smart objects** may expose only a rendered thumbnail instead of editable source content.
+- **CMYK / Lab PSDs**: `manifest.canvas.color_mode` records the document color space and emits a warning when non-RGB, as browser sRGB rendering may shift colors.
+- **Shape & layer effects**: vector masks, `GradientOverlay`, `ColorOverlay`, `Stroke`, `DropShadow`, and `OuterGlow` require `psd-tools[composite]`. The exporter fails instead of silently falling back to `topil()`.
+- **Text effects, warp, and rotation**: text layers with Photoshop effects, warp deformation, or rotation > 0.5° cannot be represented accurately by flat HTML spans. The exporter flags them `semantic_eligible: false` so semantic builds keep their faithful raster PNG while retaining text metadata.
+- **Missing fonts**: exact PSD fonts on visible text layers are required for semantic text. Fonts appearing solely on hidden draft layers are recorded in `hiddenRequired` and do not block builds.
+- **Font collections**: `.ttf`/`.otf` filenames may actually be TTC/OTC collections (`ttcf` signature). The builder inspects collection faces, honors explicit `fontNumber` or auto-matches by PSD font name, and records selection evidence in `font-audit.json`.
+- **Bundled fallbacks**: subsetted `Source Han Sans CN`, `PingFang SC`, `Roboto`, and `Arvo` are always copied into `output/fonts/` and appended after the exact WebFont in CSS `font-family` (ordered by `cjk`, `latin`, or `serif`). They improve runtime resilience but never clear a missing exact-font audit.
+- **Single-line & manual-break text**: PSD glyph bounds are tight; single-line text uses `white-space: nowrap` and `overflow: visible`. Manual `\r` line breaks are compared against `psd_line_count` (computed with intra-glyph gap merging so characters like `二`/`三`/`=` are never split) and switched to `white-space: pre` if font-metric variance introduces an extra wrap.
+- **Clipping masks**: `psd-tools` composites visible `clipping=True` children directly into their base layer's `composite()`. The exporter consolidates clipped children onto the base layer (recording `clipped_layers` metadata) instead of exporting unclipped duplicate rectangles on top.
+- **Group flattening**: ordinary groups are structural containers (their bounds are recorded in `manifest.groups[]` for hotspot lookup, with no image asset). A group asset is allowed only when the PSD itself applies an enabled layer effect on that group (`asset_scope: "group-effect"`, `flatten_reason: "group-level-effect"`).
 
-## Recovery
+## Transparent Effect Synthesis & Bounds
 
-1. Use `manifest.json` to find the failing layer and its bounds.
-2. Install `psd-tools[composite]` and rerun the export. `validate_output.py` treats effect-bearing `topil()` fallbacks as failures.
-3. Inspect the individual layer with `layer.topil()` or open it in Photoshop/Photopea and export that layer as a transparent PNG.
-4. Keep the recovered asset at the same bounds and z-index. Do not replace the whole page with a flattened screenshot.
-5. Re-render the H5 and compare against `preview.png` at the PSD's native aspect ratio.
+Outer strokes (`Stroke` with `OutF`/`CtrF`), `DropShadow`, and `OuterGlow` extend outside `layer.bbox`. The exporter expands the viewport (`effect_padding`) around both leaf layers and `group-effect` groups, renders the isolated layer onto a transparent canvas via `layer.composite(viewport=expanded_bounds)`, and synthesizes enabled `DropShadow`/`OuterGlow` directly from the isolated alpha channel behind the layer (`render_mode: "composite-effect"`). This avoids cropping the flattened PSD and prevents opaque background or upper-layer leakage into rounded corners and page overlays.
 
-## Effect Bounds
+## Visual Verification & Recovery
 
-Drop shadows and outer glows can extend outside a layer's Photoshop `bbox`. The exporter estimates the effect extent, caches one full-PSD composite per source, and uses the full composite only for the outside effect band while keeping the original layer's isolated pixels inside the original bounds. The manifest records `render_mode: "composite-context"` and the expanded bounds. This avoids cropping a tabbar shadow while limiting duplication of neighboring layers.
-
-## Asset Boundary
-
-The default export policy is `visible-leaf-plus-group-effect-boundaries`. Every ordinary asset must point to one visible PSD leaf layer and preserve its `path`, `bounds`, z-order, text metadata, and effects. A group asset is accepted only when its own PSD layer effects are recorded as `flatten_reason: "group-level-effect"`; this is different from manually exporting a whole tabbar or menu. The exporter and validator reject arbitrary group flattening.
+1. Run `scripts/validate_output.py <output-dir>` to verify manifests, assets, fonts, and interaction hotspots.
+2. Run `scripts/diff_preview.py <preview.png> <screenshot.png> --manifest <manifest.json> --out-dir <review/>` to get an SSIM score, red diff heatmap, side-by-side comparison, and `top_mismatched_layers` ranked by changed-pixel ratio.
+3. For any layer with composite failure, confirm `psd-tools[composite]` is installed; if a Photoshop-only filter/adjustment still differs, export that single layer as a transparent PNG from Photoshop/Photopea at the exact same bounds and z-index.
+4. Re-run `diff_preview.py` until every visible mismatch is resolved or traced to a documented layer cause.
