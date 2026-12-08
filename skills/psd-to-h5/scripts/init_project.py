@@ -90,6 +90,8 @@ def main() -> None:
             "project.designHeight": {"作用": "PSD 设计稿高度，必须与 PSD 画布一致。", "示例": args.design_height},
             "project.outputDir": {"作用": "构建产物目录，相对于 flow.json。", "示例": "output"},
             "project.assetFormat": {"作用": "可选的切片图像格式：png（默认）、webp 或 auto（大尺寸不透明图自动用 WebP，带透明通道用 PNG）。", "示例": "png"},
+            "project.targetWidth": {"作用": "可选的目标 H5 画布宽度（如 750）；当设计师使用 300DPI 超宽画布（如 6299px）时，统一等比缩放坐标、字号、preview 和切片，大幅减小体积与内存。", "示例": 750},
+            "project.assetDpr": {"作用": "配合 targetWidth 使用的切片清晰度倍率（默认 1，设为 2 可导出 @2x 高清位图）。", "示例": 2},
             "project.textMode": {"作用": "是否使用 WebFont 语义文字。语义文字的 CSS 字体栈始终是 PSD 原字体、skill 内置兜底字体、系统字体；原字体缺失时默认阻止构建，只有显式 --allow-missing-fonts 才允许临时使用兜底栈。", "示例": "semantic"},
             "project.platform": {"作用": "目标视口类型。universal 兼容移动端和 PC，mobile 适合 H5，pc 适合桌面固定画布。", "示例": "universal"},
             "project.layout": {"作用": "所有 PSD 元素共同使用的画布缩放规则；不要让单个元素自行使用另一套尺寸单位。", "示例": {"mode": "canvas", "scale": "down-only", "maxStageWidth": 1440, "minViewportWidth": 1024, "center": True}},

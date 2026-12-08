@@ -33,6 +33,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--include-hidden", action="store_true", help="Export hidden leaf layers too")
     parser.add_argument("--text-mode", choices=("raster", "semantic"), default="raster")
     parser.add_argument("--format", dest="asset_format", choices=("png", "webp", "auto"), default="png", help="Asset image format (default: png; auto uses WebP for large opaque images)")
+    parser.add_argument("--target-width", type=int, default=0, help="Optional target H5 canvas width (e.g. 750) to proportionally downscale oversized print/300DPI PSDs")
+    parser.add_argument("--asset-dpr", type=float, default=1.0, help="Device pixel ratio multiplier for exported bitmaps when --target-width downscales (e.g. 2 for crisp @2x)")
     parser.add_argument("--platform", choices=("universal", "mobile", "pc"), default="universal", help="Target viewport family for standalone HTML preview")
     parser.add_argument("--allow-render-fallback", action="store_true", help="Allow effect-bearing layers to fall back to topil when composite rendering fails")
     parser.add_argument("--force", action="store_true", help="Allow overwriting generated files in an existing output directory")
@@ -323,7 +325,21 @@ def text_runs(layer: Any, text: str) -> list[dict[str, Any]]:
             result.append({"text": segment, **style})
         if cursor < total and result:
             result[-1]["text"] += text[cursor:]
-        return result
+        # Merge adjacent runs whose rendered style is identical (Photoshop often
+        # splits uniform text layers into multiple identical runs on edits/newlines).
+        merged: list[dict[str, Any]] = []
+        for item in result:
+            if merged:
+                prev = merged[-1]
+                same_style = all(
+                    prev.get(k) == item.get(k)
+                    for k in ("font_family", "font_size", "font_weight", "font_style", "letter_spacing", "color")
+                )
+                if same_style:
+                    prev["text"] += item["text"]
+                    continue
+            merged.append(item)
+        return merged
     except Exception:
         return []
 
@@ -466,21 +482,56 @@ def effect_context_bounds(bounds: list[int], padding: int, canvas_size: tuple[in
     )
 
 
-def composite_banded(psd: Any, band_height: int = 24000):
-    """Banded viewport composite fallback for canvases exceeding psd-tools' 30000px limit."""
+def composite_banded(psd: Any, band_height: int = 24000, target_size: tuple[int, int] | None = None):
+    """Banded viewport composite fallback for canvases exceeding psd-tools' 30000px limit.
+
+    When target_size is provided, each band is downscaled immediately before
+    pasting so oversized 300DPI/PSB canvases do not allocate gigabyte buffers.
+    """
     from PIL import Image
 
     width, height = int(psd.width), int(psd.height)
-    stitched = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    out_w, out_h = target_size if target_size else (width, height)
+    scale_y = out_h / height if height else 1.0
+    stitched = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
     y = 0
     while y < height:
         y1 = min(y + band_height, height)
         piece = psd.composite(viewport=(0, y, width, y1), force=True)
         if piece.mode != "RGBA":
             piece = piece.convert("RGBA")
-        stitched.paste(piece, (0, y))
+        if target_size and (out_w != width or out_h != height):
+            dst_y0 = int(round(y * scale_y))
+            dst_y1 = out_h if y1 >= height else max(dst_y0 + 1, int(round(y1 * scale_y)))
+            piece = piece.resize((out_w, dst_y1 - dst_y0), Image.Resampling.LANCZOS)
+            stitched.paste(piece, (0, dst_y0))
+        else:
+            stitched.paste(piece, (0, y))
         y = y1
     return stitched
+
+
+def scale_bounds(bounds: list[int], scale: float) -> list[int]:
+    if abs(scale - 1.0) < 1e-6:
+        return bounds
+    l = int(round(bounds[0] * scale))
+    t = int(round(bounds[1] * scale))
+    r = max(l + 1, int(round(bounds[2] * scale)))
+    b = max(t + 1, int(round(bounds[3] * scale)))
+    return [l, t, r, b]
+
+
+def scale_text_record(record: dict[str, Any], scale: float) -> None:
+    if abs(scale - 1.0) < 1e-6:
+        return
+    for key in ("font_size", "line_height", "first_line_indent", "start_indent", "end_indent", "space_before", "space_after"):
+        if record.get(key) is not None:
+            record[key] = round(float(record[key]) * scale, 4)
+    for collection_key in ("text_styles", "text_runs"):
+        for item in record.get(collection_key) or []:
+            for key in ("font_size", "line_height"):
+                if item.get(key) is not None:
+                    item[key] = round(float(item[key]) * scale, 4)
 
 
 def walk_layers(
@@ -638,8 +689,23 @@ def main() -> None:
     except Exception as exc:
         fail(f"could not open PSD: {exc}")
 
-    width, height = map(int, psd.size)
-    color_mode = str(getattr(psd, "color_mode", "RGB"))
+    orig_width, orig_height = map(int, psd.size)
+    if args.target_width < 0:
+        fail("--target-width must be non-negative")
+    if args.asset_dpr <= 0:
+        fail("--asset-dpr must be positive")
+    if args.target_width and args.target_width < orig_width:
+        coord_scale = args.target_width / float(orig_width)
+        width = args.target_width
+        height = max(1, int(round(orig_height * coord_scale)))
+        pixel_scale = min(1.0, coord_scale * float(args.asset_dpr))
+    else:
+        coord_scale = 1.0
+        width, height = orig_width, orig_height
+        pixel_scale = 1.0
+
+    raw_color_mode = getattr(psd, "color_mode", "RGB")
+    color_mode = getattr(raw_color_mode, "name", str(raw_color_mode))
     depth = int(getattr(psd, "depth", 8) or 8)
     warnings: list[str] = []
     if "RGB" not in color_mode.upper() and "GRAY" not in color_mode.upper():
@@ -663,7 +729,7 @@ def main() -> None:
                     groups.append({
                         "name": str(getattr(layer, "name", "group")),
                         "path": list(path),
-                        "bounds": group_bounds,
+                        "bounds": scale_bounds(group_bounds, coord_scale),
                     })
             continue
         if not visible and not args.include_hidden:
@@ -732,11 +798,11 @@ def main() -> None:
             image, render_mode, render_warning, rendered_bounds = render_layer(
                 layer,
                 psd,
-                (width, height),
+                (orig_width, orig_height),
                 allow_render_fallback=args.allow_render_fallback,
             )
-            if rendered_bounds:
-                record["bounds"] = rendered_bounds
+            final_src_bounds = rendered_bounds or bounds
+            record["bounds"] = scale_bounds(final_src_bounds, coord_scale)
             record["render_mode"] = render_mode
             record["rendered_opacity"] = render_mode in ("composite", "composite-context", "composite-effect")
             if render_warning:
@@ -745,6 +811,13 @@ def main() -> None:
                 record["effect_fallback"] = True
             if text is not None:
                 record["psd_line_count"] = count_rendered_lines(image, record.get("font_size") or 16.0)
+                scale_text_record(record, coord_scale)
+            if pixel_scale < 0.999:
+                from PIL import Image
+
+                dst_w = max(1, int(round(image.size[0] * pixel_scale)))
+                dst_h = max(1, int(round(image.size[1] * pixel_scale)))
+                image = image.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
             asset_rel, saved_format = save_layer_asset(image, assets_dir, name, order, args.asset_format)
             record["asset"] = asset_rel
             record["asset_format"] = saved_format
@@ -756,17 +829,27 @@ def main() -> None:
         order += 1
 
     try:
-        preview_image = psd.composite().convert("RGBA")
+        if orig_height > 24000 or orig_width > 24000:
+            preview_image = composite_banded(psd, target_size=(width, height))
+        else:
+            preview_image = psd.composite().convert("RGBA")
+            if coord_scale < 0.999:
+                from PIL import Image
+
+                preview_image = preview_image.resize((width, height), Image.Resampling.LANCZOS)
         preview_image.save(output / "preview.png", "PNG", optimize=True)
     except Exception as exc:
         try:
-            composite_banded(psd).save(output / "preview.png", "PNG", optimize=True)
+            composite_banded(psd, target_size=(width, height)).save(output / "preview.png", "PNG", optimize=True)
         except Exception:
             errors.append({"name": "__composite__", "reason": str(exc)})
 
     manifest = {
         "source": str(source),
         "canvas": {"width": width, "height": height, "color_mode": color_mode, "depth": depth},
+        "source_canvas": {"width": orig_width, "height": orig_height},
+        "coordinate_scale": round(coord_scale, 6),
+        "asset_dpr": float(args.asset_dpr),
         "layer_count": len(layers),
         "group_count": len(groups),
         "text_layer_count": sum(1 for layer in layers if "text" in layer),

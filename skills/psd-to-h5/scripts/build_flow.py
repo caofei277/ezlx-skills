@@ -979,6 +979,12 @@ def main() -> None:
     asset_format = str(project.get("assetFormat", "png"))
     if asset_format not in ("png", "webp", "auto"):
         fail("project.assetFormat must be png, webp, or auto")
+    target_width = int(project.get("targetWidth", 0) or 0)
+    asset_dpr = float(project.get("assetDpr", 1.0) or 1.0)
+    if target_width < 0:
+        fail("project.targetWidth must be non-negative")
+    if asset_dpr <= 0:
+        fail("project.assetDpr must be positive")
     output = (flow_path.parent / project.get("outputDir", "output")).resolve()
     if output.exists() and any(output.iterdir()) and not args.force:
         fail(f"output is not empty: {output}; pass --force to regenerate")
@@ -1043,6 +1049,8 @@ def main() -> None:
             "--platform",
             project_config["platform"],
         ]
+        if target_width > 0:
+            command.extend(["--target-width", str(target_width), "--asset-dpr", str(asset_dpr)])
         if args.force:
             command.append("--force")
         subprocess.run(command, check=True)

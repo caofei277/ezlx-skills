@@ -44,7 +44,7 @@ Install all required Python dependencies (parsing, compositing, font subsetting,
 python3 -m pip install "psd-tools[composite]" Pillow fonttools brotli
 ```
 
-Direct single-PSD export (supports `--text-mode raster|semantic`, `--format png|webp|auto`, `--platform universal|mobile|pc`, `--include-hidden`, `--force`):
+Direct single-PSD export (supports `--text-mode raster|semantic`, `--format png|webp|auto`, `--target-width 750 --asset-dpr 2` for oversized 300DPI/PSB canvases, `--platform universal|mobile|pc`, `--include-hidden`, `--force`):
 
 ```bash
 python3 /path/to/psd-to-h5/scripts/export_psd.py \

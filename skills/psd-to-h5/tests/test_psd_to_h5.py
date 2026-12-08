@@ -156,6 +156,13 @@ class TestExportPsdFixes(unittest.TestCase):
         self.assertEqual(extracted[1]["font_weight"], 500)
         self.assertEqual(extracted[1]["color"], "#0000ff")
 
+    def test_identical_adjacent_runs_merge_to_single_run(self):
+        same = {"StyleSheet": {"StyleSheetData": {"Font": 0, "FontSize": 24.0, "FillColor": {"Values": [1, 0, 0, 0]}}}}
+        layer = make_fake_type_layer(text="第一行\r第二行", runs=[same, same], run_lengths=[4, 3])
+        extracted = export_psd.text_runs(layer, layer.text)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["text"], "第一行\r第二行")
+
     def test_count_rendered_lines_merges_intra_glyph_gaps(self):
         # Simulate character "三": 3 thin horizontal bars separated by 4px gaps (font_size=40 -> min_gap=9px).
         img = Image.new("RGBA", (60, 120), (0, 0, 0, 0))
@@ -287,10 +294,14 @@ class TestEndToEndAndDiff(unittest.TestCase):
             psd.append(layer)
             psd.save(psd_path)
 
-            # Standalone export test (--format webp)
+            # Standalone export test (--format webp + --target-width + --asset-dpr)
             standalone_out = root / "standalone"
             subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "export_psd.py"), str(psd_path), str(standalone_out), "--format", "webp"],
+                [
+                    sys.executable, str(SCRIPTS_DIR / "export_psd.py"),
+                    str(psd_path), str(standalone_out),
+                    "--format", "webp", "--target-width", "100", "--asset-dpr", "2",
+                ],
                 check=True, capture_output=True, text=True,
             )
             standalone_val = subprocess.run(
@@ -300,6 +311,11 @@ class TestEndToEndAndDiff(unittest.TestCase):
             self.assertEqual(standalone_val.returncode, 0, msg=standalone_val.stdout + standalone_val.stderr)
             standalone_manifest = json.loads((standalone_out / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(standalone_manifest["layers"][0]["asset_format"], "webp")
+            self.assertEqual(standalone_manifest["canvas"]["width"], 100)
+            self.assertEqual(standalone_manifest["canvas"]["height"], 150)
+            self.assertEqual(standalone_manifest["canvas"]["color_mode"], "RGB")
+            self.assertEqual(standalone_manifest["warnings"], [])
+            self.assertEqual(standalone_manifest["layers"][0]["bounds"], [20, 50, 80, 90])
 
             # Flow build test with overlay + sanitized URL-unsafe title & overlay ID
             overlay_psd_path = root / "modal.psd"

@@ -171,6 +171,14 @@ def main() -> int:
     asset_format = project.get("assetFormat", "png")
     if asset_format not in ("png", "webp", "auto"):
         errors.append("project.assetFormat must be png, webp, or auto")
+    if "targetWidth" in project:
+        tw = project.get("targetWidth")
+        if not isinstance(tw, int) or tw < 0:
+            errors.append("project.targetWidth must be a non-negative integer")
+    if "assetDpr" in project:
+        dpr = project.get("assetDpr")
+        if not isinstance(dpr, (int, float)) or isinstance(dpr, bool) or dpr <= 0:
+            errors.append("project.assetDpr must be a positive number")
     layout = project.get("layout", {})
     if not isinstance(layout, dict):
         errors.append("project.layout must be an object")
