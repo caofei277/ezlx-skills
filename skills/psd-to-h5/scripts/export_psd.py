@@ -482,7 +482,48 @@ def effect_context_bounds(bounds: list[int], padding: int, canvas_size: tuple[in
     )
 
 
-def composite_banded(psd: Any, band_height: int = 24000, target_size: tuple[int, int] | None = None):
+def render_embedded_preview(psd: Any, target_size: tuple[int, int], band_height: int = 4096):
+    """Fast low-RAM decoder for Photoshop's embedded merged RGB/RGBA preview.
+
+    Works even on oversized PSB canvases (>30000px per axis) where psd.topil()
+    raises ValueError and composite(force=True) takes minutes.
+    """
+    if not getattr(psd, "has_preview", lambda: False)():
+        return None
+    raw_mode = getattr(psd, "color_mode", None)
+    mode_name = getattr(raw_mode, "name", str(raw_mode)).upper()
+    depth = int(getattr(psd, "depth", 8) or 8)
+    if mode_name != "RGB" or depth != 8:
+        return None
+    import numpy as np
+    from PIL import Image
+
+    channels = psd._record.image_data.get_data(psd._record.header)
+    if not isinstance(channels, list) or len(channels) < 3:
+        return None
+    width, height = int(psd.width), int(psd.height)
+    out_w, out_h = target_size
+    use_alpha = len(channels) >= 4
+    ch_count = 4 if use_alpha else 3
+    ch_arrs = [np.frombuffer(c, dtype=np.uint8).reshape(height, width) for c in channels[:ch_count]]
+    stitched = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
+    pil_mode = "RGBA" if use_alpha else "RGB"
+    scale_y = out_h / height if height else 1.0
+    for y in range(0, height, band_height):
+        y1 = min(y + band_height, height)
+        stack = np.stack([arr[y:y1] for arr in ch_arrs], axis=-1)
+        piece = Image.fromarray(stack, pil_mode).convert("RGBA")
+        if out_w != width or out_h != height:
+            dst_y0 = int(round(y * scale_y))
+            dst_y1 = out_h if y1 >= height else max(dst_y0 + 1, int(round(y1 * scale_y)))
+            piece = piece.resize((out_w, dst_y1 - dst_y0), Image.Resampling.LANCZOS)
+            stitched.paste(piece, (0, dst_y0))
+        else:
+            stitched.paste(piece, (0, y))
+    return stitched
+
+
+def composite_banded(psd: Any, band_height: int = 4096, target_size: tuple[int, int] | None = None):
     """Banded viewport composite fallback for canvases exceeding psd-tools' 30000px limit.
 
     When target_size is provided, each band is downscaled immediately before
@@ -829,14 +870,16 @@ def main() -> None:
         order += 1
 
     try:
-        if orig_height > 24000 or orig_width > 24000:
-            preview_image = composite_banded(psd, target_size=(width, height))
-        else:
-            preview_image = psd.composite().convert("RGBA")
-            if coord_scale < 0.999:
-                from PIL import Image
+        preview_image = render_embedded_preview(psd, (width, height))
+        if preview_image is None:
+            if orig_height > 24000 or orig_width > 24000:
+                preview_image = composite_banded(psd, target_size=(width, height))
+            else:
+                preview_image = psd.composite().convert("RGBA")
+                if coord_scale < 0.999:
+                    from PIL import Image
 
-                preview_image = preview_image.resize((width, height), Image.Resampling.LANCZOS)
+                    preview_image = preview_image.resize((width, height), Image.Resampling.LANCZOS)
         preview_image.save(output / "preview.png", "PNG", optimize=True)
     except Exception as exc:
         try:
