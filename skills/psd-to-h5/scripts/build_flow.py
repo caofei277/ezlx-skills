@@ -678,6 +678,7 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
     stage.dataset.state = stateKey;
 
     const isOverlay = state.mode === 'overlay';
+    stage.dataset.overlay = isOverlay ? 'true' : 'false';
     const baseKey = isOverlay ? (state.base || runtime.initial) : stateKey;
     const baseState = runtime.states[baseKey];
 

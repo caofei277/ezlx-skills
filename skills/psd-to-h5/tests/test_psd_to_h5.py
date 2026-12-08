@@ -479,6 +479,8 @@ class TestV2Upgrades(unittest.TestCase):
             include_hotspot=True,
         )
         self.assertIn(".flow-input", css)
+        self.assertIn(".flow-text, .flow-hotspot, .flow-input { pointer-events: auto; }", css)
+        self.assertIn('.flow-stage[data-overlay="true"] .flow-base-layers .flow-text { pointer-events: none; }', css)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -532,6 +534,7 @@ class TestV2Upgrades(unittest.TestCase):
             app_js = (page_dir / "app.js").read_text(encoding="utf-8")
             self.assertIn("element.type === 'input'", app_js)
             self.assertIn("flow-solid", app_js)
+            self.assertIn("stage.dataset.overlay", app_js)
             manifest = json.loads((page_dir / "default" / "manifest.json").read_text(encoding="utf-8"))
             bg_records = [l for l in manifest["layers"] if l["name"] == "背景"]
             self.assertTrue(bg_records and bg_records[0].get("css_background_eligible"))

@@ -176,9 +176,9 @@ def build_stage_css(
             ".sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; "
             "overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }\n"
             f".{prefix}-base-layers, .{prefix}-overlay-layers, .{prefix}-hotspots {{ "
-            f"position: absolute; inset: 0; }}\n"
-            f".{prefix}-base-layers, .{prefix}-overlay-layers {{ pointer-events: none; }}\n"
-            f".{prefix}-text {{ pointer-events: auto; }}\n"
+            f"position: absolute; inset: 0; pointer-events: none; }}\n"
+            f".{prefix}-text, .{prefix}-hotspot, .{prefix}-input {{ pointer-events: auto; }}\n"
+            f'.{prefix}-stage[data-overlay="true"] .{prefix}-base-layers .{prefix}-text {{ pointer-events: none; }}\n'
         )
     prefix_css = f"{font_face_css}\n" if font_face_css else ""
     return (
