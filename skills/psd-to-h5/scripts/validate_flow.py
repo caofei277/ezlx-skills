@@ -68,6 +68,9 @@ def validate_element_entries(owner: str, entries: Any, errors: list[str]) -> Non
         if not isinstance(element, dict) or not isinstance(element.get("id"), str) or not element["id"]:
             errors.append(f"{owner}.elements entries need string ids")
             continue
+        el_type = element.get("type")
+        if el_type is not None and el_type not in ("button", "link", "input"):
+            errors.append(f"{owner}.elements[{element['id']}].type must be button, link, or input")
         if element["id"] in seen:
             errors.append(f"duplicate element id: {owner}:{element['id']}")
         seen.add(element["id"])
@@ -273,6 +276,23 @@ def main() -> int:
                 args.strict,
             )
 
+    for screen in screens:
+        if not isinstance(screen, dict) or not isinstance(screen.get("id"), str):
+            continue
+        sid = screen["id"]
+        has_elements = bool(screen.get("elements"))
+        has_transitions = any(
+            isinstance(tr, dict) and normalize_target(str(tr.get("from", ""))).startswith(f"{sid}:")
+            for tr in transitions
+        )
+        if not has_elements and not has_transitions:
+            cand_count = len(screen.get("_elementCandidates") or [])
+            suffix = f" ({cand_count} candidate(s) in _elementCandidates)" if cand_count else ""
+            warnings.append(
+                f"{sid} has no interactive elements or transitions declared{suffix}; "
+                "confirm if static page or review elements[]"
+            )
+
     # PSD text layers define required project inputs. System-installed fonts do
     # not count; every discovered family needs an explicit fonts/ mapping.
     psd_paths = flow_psd_paths(data, base_dir)
@@ -292,6 +312,7 @@ def main() -> int:
             if not args.no_update_fonts:
                 data["_fontAudit"] = {
                     "说明": "由 validate_flow.py 根据可见 PSD 文本图层自动补齐；用户必须把对应 TTF/OTF 放入 fonts/ 并确认 project.fonts 路径。",
+                    "canvases": font_scan.get("canvases", []),
                     "required": font_scan["required"],
                     "hiddenRequired": font_scan.get("hidden_required", []),
                     "missingMapping": font_audit["missing_mapping"],
@@ -301,6 +322,20 @@ def main() -> int:
                 flow_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 if added_fonts:
                     print(f"font mappings added to flow.json: {', '.join(added_fonts)}")
+            has_target_width = bool(int(project.get("targetWidth", 0) or 0) > 0)
+            design_width = int(project.get("designWidth", 750) or 750)
+            for canvas in font_scan.get("canvases", []):
+                cw, ch = int(canvas.get("width", 0)), int(canvas.get("height", 0))
+                if canvas.get("exceeds_30k"):
+                    warnings.append(
+                        f"oversized canvas ({cw}x{ch} > 30000 px per axis) in {canvas['psd']}; "
+                        "full-span layers use topil-fallback (consider setting project.targetWidth + assetDpr)"
+                    )
+                elif cw > design_width * 2 and not has_target_width:
+                    warnings.append(
+                        f"wide canvas ({cw}x{ch}) in {canvas['psd']} without project.targetWidth; "
+                        "consider setting project.targetWidth + project.assetDpr"
+                    )
             for item in font_scan.get("hidden_required", []):
                 warnings.append(f"hidden-layer font (non-blocking): {item['name']} ({', '.join(item['psds'])})")
             for item in font_scan["errors"]:

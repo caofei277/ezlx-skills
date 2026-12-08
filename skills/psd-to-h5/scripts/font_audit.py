@@ -97,6 +97,7 @@ def scan_psd_paths(
     required: dict[str, dict[str, Any]] = {}
     hidden_only: dict[str, dict[str, Any]] = {}
     psds: list[str] = []
+    canvases: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     seen_paths: set[Path] = set()
     PSDImage = load_psd_image()
@@ -112,6 +113,13 @@ def scan_psd_paths(
             continue
         try:
             psd = PSDImage.open(path)
+            w, h = int(psd.width), int(psd.height)
+            canvases.append({
+                "psd": display_path,
+                "width": w,
+                "height": h,
+                "exceeds_30k": (w > 30000 or h > 30000),
+            })
             visible_names: set[str] = set()
             hidden_names: set[str] = set()
             for layer, visible in walk_layers(psd):
@@ -138,6 +146,7 @@ def scan_psd_paths(
             del hidden_only[name]
     return {
         "psds": sorted(psds),
+        "canvases": canvases,
         "required": [required[name] for name in sorted(required)],
         "hidden_required": [hidden_only[name] for name in sorted(hidden_only)],
         "errors": errors,
@@ -167,6 +176,75 @@ def suggested_mapping(name: str) -> dict[str, str]:
         "format": "otf",
         "family": name,
     }
+
+
+INTERACTION_KEYWORDS = (
+    "搜索", "输入", "按钮", "btn", "button", "tab", "nav", "提交", "确认",
+    "登录", "注册", "购买", "下单", "返回", "关闭", "close", "back", "search",
+    "input", "更多", "详情", "客服", "购物车", "首页", "我的", "分类", "专区",
+    "礼包", "签到", "菜单", "链接", "link",
+)
+INPUT_KEYWORDS = ("搜索", "输入", "input", "search", "|input")
+EXPLICIT_SUFFIXES = ("|button", "|link", "|input")
+
+
+def _candidate_reason(name: str) -> str | None:
+    lower = name.lower()
+    for suffix in EXPLICIT_SUFFIXES:
+        if lower.endswith(suffix):
+            return f"suffix:{suffix}"
+    for kw in INTERACTION_KEYWORDS:
+        if kw in lower:
+            return f"keyword:{kw}"
+    return None
+
+
+def discover_interaction_candidates(psd: Any, coord_scale: float = 1.0, max_items: int = 40) -> list[dict[str, Any]]:
+    """Scan visible PSD layers/groups for likely buttons, links, or inputs without guessing routes."""
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, tuple[int, int, int, int]]] = set()
+
+    def _walk(node: Any, parent_visible: bool = True, path: tuple[str, ...] = ()) -> None:
+        if len(candidates) >= max_items:
+            return
+        for child in node:
+            if len(candidates) >= max_items:
+                return
+            name = str(getattr(child, "name", "") or "").strip()
+            visible = parent_visible and bool(getattr(child, "visible", True))
+            cur_path = path + (name or "layer",)
+            kind = str(getattr(child, "kind", "unknown"))
+            if visible and name:
+                reason = _candidate_reason(name)
+                bbox = getattr(child, "bbox", None)
+                if reason and bbox and len(bbox) == 4:
+                    try:
+                        l, t, r, b = (int(round(float(v) * coord_scale)) for v in bbox)
+                    except (TypeError, ValueError):
+                        l = t = r = b = 0
+                    if r > l and b > t:
+                        key = ("/".join(cur_path), (l, t, r, b))
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            lower = name.lower()
+                            suggested_type = "input" if any(k in lower for k in INPUT_KEYWORDS) else (
+                                "link" if lower.endswith("|link") else "button"
+                            )
+                            clean_id = re.sub(r"\|(button|link|input)$", "", name, flags=re.IGNORECASE).strip() or name
+                            candidates.append({
+                                "suggestedId": clean_id,
+                                "layer": "/".join(cur_path),
+                                "kind": kind,
+                                "bounds": [l, t, r, b],
+                                "suggestedType": suggested_type,
+                                "reason": reason,
+                                "note": "TODO: 请确认是否可交互；若需要，移入 elements[] 并补充 transitions[]",
+                            })
+            if kind == "group":
+                _walk(child, visible, cur_path)
+
+    _walk(psd)
+    return candidates
 
 
 def audit_project_fonts(required: list[dict[str, Any]], project: dict[str, Any], base_dir: Path) -> dict[str, Any]:

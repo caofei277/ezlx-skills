@@ -9,7 +9,13 @@ import os
 import sys
 from pathlib import Path
 
-from font_audit import audit_project_fonts, scan_psd_paths, suggested_mapping
+from font_audit import (
+    audit_project_fonts,
+    discover_interaction_candidates,
+    load_psd_image,
+    scan_psd_paths,
+    suggested_mapping,
+)
 
 
 def fail(message: str) -> None:
@@ -120,7 +126,10 @@ def main() -> None:
             "screens[].elements[].layer": {"作用": "用于定位点击区域的 PSD 图层名称；找不到时使用 bounds。", "示例": "红包分享"},
             "screens[].elements[].bounds": {"作用": "可选点击区域，格式为 [left, top, right, bottom]，使用 PSD 坐标。", "示例": [419, 1023, 507, 1046]},
             "screens[].elements[].description": {"作用": "说明点击区域的业务意图和预期结果。", "示例": "点击红包分享，打开页面内分享弹层。"},
+            "screens[].elements[].type": {"作用": "可选控件类型：button（默认按钮）、link（链接）或 input（原位透明原生输入框）。", "示例": "input"},
+            "screens[].elements[].placeholder": {"作用": "当 type=input 时的输入框占位提示文字。", "示例": "输入搜索关键词"},
             "screens[].elements[].action": {"作用": "可选的人类可读动作说明，不参与路由匹配。", "示例": "打开分享红包弹窗"},
+            "screens[]._elementCandidates": {"作用": "初始化从 PSD 扫描出的疑似交互图层候选清单（不自动生效，请审核后移入 elements[]）。", "示例": [{"suggestedId": "搜索栏", "layer": "top/搜索栏", "bounds": [174, 42, 727, 97], "suggestedType": "input"}]},
             "screens[].overlays[]": {"作用": "属于当前页面的弹窗、抽屉、遮罩、底部弹层，不会创建独立页面。", "示例": "分享红包、资产明细弹窗、筛选抽屉。"},
             "screens[].overlays[].id": {"作用": "页面内 overlay 的唯一 ID。", "示例": "分享红包"},
             "screens[].overlays[].psd": {"作用": "overlay 对应 PSD 文件路径；应与默认页面保持画布尺寸和坐标对齐。", "示例": "psd/我的-分享红包.psd"},
@@ -163,18 +172,33 @@ def main() -> None:
         # Real PSD inputs are already registered as screens; leave interactions
         # empty until the user describes them instead of retaining fake routes.
         flow["transitions"] = []
+        PSDImage = None
+        try:
+            PSDImage = load_psd_image()
+        except Exception:
+            PSDImage = None
         for raw_path in args.psd:
             source = Path(raw_path).expanduser().resolve()
             screen_id = screen_id_for(source, used_ids)
-            flow["screens"].append(
-                {
-                    "id": screen_id,
-                    "default": flow_path_for(source, root),
-                    "description": f"由 {source.name} 初始化的独立页面；请补充页面用途、用户目标和交互说明。",
-                    "elements": [],
-                    "overlays": [],
-                }
-            )
+            candidates: list[dict] = []
+            if PSDImage is not None and source.is_file():
+                try:
+                    psd_obj = PSDImage.open(source)
+                    w = int(getattr(psd_obj, "width", 0) or 0)
+                    scale = (args.design_width / float(w)) if (w > args.design_width * 2 and args.design_width > 0) else 1.0
+                    candidates = discover_interaction_candidates(psd_obj, coord_scale=scale)
+                except Exception:
+                    candidates = []
+            screen_entry: dict = {
+                "id": screen_id,
+                "default": flow_path_for(source, root),
+                "description": f"由 {source.name} 初始化的独立页面；请补充页面用途、用户目标和交互说明。",
+                "elements": [],
+                "overlays": [],
+            }
+            if candidates:
+                screen_entry["_elementCandidates"] = candidates
+            flow["screens"].append(screen_entry)
     else:
         flow["screens"] = [
             {
@@ -204,8 +228,23 @@ def main() -> None:
         for item in scan["required"]:
             project["fonts"].setdefault(item["name"], suggested_mapping(item["name"]))
         audit = audit_project_fonts(scan["required"], project, root)
+        for canvas in scan.get("canvases", []):
+            w, h = int(canvas.get("width", 0)), int(canvas.get("height", 0))
+            if canvas.get("exceeds_30k"):
+                print(
+                    f"[psd-to-h5] warning: {canvas['psd']} is {w}x{h} (>30000 px per axis); "
+                    "consider resizing in Photoshop or setting project.targetWidth + project.assetDpr",
+                    file=sys.stderr,
+                )
+            elif w > args.design_width * 2:
+                print(
+                    f"[psd-to-h5] note: {canvas['psd']} ({w}x{h}) is >2x --design-width ({args.design_width}); "
+                    "consider setting project.targetWidth + project.assetDpr",
+                    file=sys.stderr,
+                )
         flow["_fontAudit"] = {
             "说明": "初始化时从可见 PSD 文本图层读取的字体清单；字体文件必须由用户放入 fonts/ 并在 project.fonts 中确认路径。",
+            "canvases": scan.get("canvases", []),
             "required": scan["required"],
             "hiddenRequired": scan.get("hidden_required", []),
             "missingMapping": audit["missing_mapping"],

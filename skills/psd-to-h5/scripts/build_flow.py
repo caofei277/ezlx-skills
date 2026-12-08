@@ -599,7 +599,8 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
       && Boolean(layer.text)
       && Boolean(layer.font_css_family)
       && layer.semantic_eligible !== false;
-    const node = document.createElement(isSemantic ? 'span' : 'img');
+    const isSolid = !isSemantic && Boolean(layer.css_background_eligible) && Boolean(layer.solid_color);
+    const node = document.createElement(isSemantic ? 'span' : (isSolid ? 'div' : 'img'));
     const opacity = layer.rendered_opacity ? 1 : (layer.opacity / 255);
     const blend = layer.css_blend_mode ? `mix-blend-mode:${layer.css_blend_mode};` : '';
     node.dataset.layer = layer.name;
@@ -650,6 +651,10 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
           node.dataset.fixManualLines = String(layer.psd_line_count);
         }
       }
+    } else if (isSolid) {
+      node.className = 'flow-layer flow-solid';
+      node.dataset.solidColor = layer.solid_color;
+      node.style.backgroundColor = layer.solid_color;
     } else {
       node.className = 'flow-layer';
       node.alt = layer.text || '';
@@ -690,6 +695,29 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
 
     const hsFragment = document.createDocumentFragment();
     for (const element of state.elements) {
+      if (element.type === 'input') {
+        const input = document.createElement('input');
+        input.className = 'flow-input';
+        input.type = element.inputType || 'text';
+        input.placeholder = element.placeholder || '';
+        input.ariaLabel = element.description || element.id;
+        input.dataset.trigger = element.id;
+        if (element.name) input.name = element.name;
+        input.style.cssText = cssPosition(element.bounds);
+        if (element.fontSize != null) input.style.setProperty('--font-size', String(element.fontSize));
+        if (element.color) input.style.setProperty('--color', String(element.color));
+        if (element.placeholderColor) input.style.setProperty('--placeholder-color', String(element.placeholderColor));
+        if (element.paddingX != null) input.style.setProperty('--padding-x', String(element.paddingX));
+        if (element.borderRadius != null) input.style.setProperty('--radius', String(element.borderRadius));
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            stage.dispatchEvent(new CustomEvent('psd-flow-input', { detail: { id: element.id, value: input.value } }));
+            transition(element.id);
+          }
+        });
+        hsFragment.append(input);
+        continue;
+      }
       const button = document.createElement('button');
       button.className = 'flow-hotspot';
       button.type = 'button';
@@ -1084,12 +1112,16 @@ def main() -> None:
                 )
             if not isinstance(bounds, list) or len(bounds) != 4:
                 continue
-            elements.append({
+            el_record = {
                 "id": element["id"],
                 "description": element.get("description", element["id"]),
                 "bounds": bounds,
                 "source": element_source,
-            })
+            }
+            for opt_key in ("type", "placeholder", "inputType", "fontSize", "color", "placeholderColor", "paddingX", "borderRadius", "name"):
+                if element.get(opt_key) is not None:
+                    el_record[opt_key] = element[opt_key]
+            elements.append(el_record)
         element_ids = {element["id"] for element in elements}
         for trigger in sorted(trigger_index.get(key, set())):
             if trigger not in element_ids:

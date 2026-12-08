@@ -162,6 +162,17 @@ def build_stage_css(
             f"height: calc(var(--h) * 100% / var(--design-height)); "
             f"z-index: 10000; border: 0; background: transparent; cursor: pointer; }}\n"
             f".{prefix}-hotspot:focus-visible {{ outline: 2px solid #c88735; outline-offset: -2px; border-radius: 8px; }}\n"
+            f".{prefix}-input {{ position: absolute; "
+            f"left: calc(var(--x) * 100% / var(--design-width)); "
+            f"top: calc(var(--y) * 100% / var(--design-height)); "
+            f"width: calc(var(--w) * 100% / var(--design-width)); "
+            f"height: calc(var(--h) * 100% / var(--design-height)); "
+            f"z-index: 10001; border: 0; background: transparent; outline: none; font-family: inherit; "
+            f"font-size: calc(var(--font-size, 26) * var(--u)); color: var(--color, #333333); "
+            f"padding: 0 calc(var(--padding-x, 12) * var(--u)); }}\n"
+            f".{prefix}-input::placeholder {{ color: var(--placeholder-color, #999999); }}\n"
+            f".{prefix}-input:focus-visible {{ outline: 2px solid #c88735; outline-offset: -2px; "
+            f"border-radius: calc(var(--radius, 8) * var(--u)); }}\n"
             ".sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; "
             "overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }\n"
             f".{prefix}-base-layers, .{prefix}-overlay-layers, .{prefix}-hotspots {{ "
@@ -238,6 +249,13 @@ def render_standalone_layer_html(layer: dict[str, Any], index: int, text_mode: s
         eligible, _ = semantic_eligibility(layer)
     use_semantic = text_mode == "semantic" and bool(text) and bool(eligible)
     if not use_semantic:
+        if layer.get("css_background_eligible") and layer.get("solid_color"):
+            solid_color = escape(str(layer["solid_color"]), quote=True)
+            return (
+                f'      <div class="psd-layer psd-solid" data-layer="{escape(layer["name"], quote=True)}" '
+                f'data-kind="{escape(str(layer["kind"]), quote=True)}" data-solid-color="{solid_color}" '
+                f'style="{base_style}background-color:{solid_color};"></div>'
+            )
         src = url_path(layer["asset"])
         return (
             f'      <img class="psd-layer" src="{src}" alt="{alt}" '
