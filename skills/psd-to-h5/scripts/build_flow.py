@@ -653,7 +653,6 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
     } else {
       node.className = 'flow-layer';
       node.alt = layer.text || '';
-      node.decoding = 'async';
       node.src = layer.asset_url || layer.asset;
     }
     return node;
@@ -800,6 +799,7 @@ def write_runtime(page_dir: Path, runtime: dict[str, Any], html_path: Path, outp
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="icon" href="data:," />
     <title>{page_title}</title>
     <link rel="stylesheet" href="./{asset_dir_url}/styles.css" />
   </head>

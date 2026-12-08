@@ -495,6 +495,7 @@ def render_embedded_preview(psd: Any, target_size: tuple[int, int], band_height:
     depth = int(getattr(psd, "depth", 8) or 8)
     if mode_name != "RGB" or depth != 8:
         return None
+    import io
     import numpy as np
     from PIL import Image
 
@@ -520,6 +521,24 @@ def render_embedded_preview(psd: Any, target_size: tuple[int, int], band_height:
             stitched.paste(piece, (0, dst_y0))
         else:
             stitched.paste(piece, (0, y))
+    # Apply embedded ICC profile -> sRGB on the compact target-sized preview so
+    # preview.png color matches layer.composite(apply_icc=True).
+    try:
+        from PIL import ImageCms
+        from psd_tools.constants import Resource
+
+        resources = getattr(psd, "image_resources", None)
+        if resources is not None and Resource.ICC_PROFILE in resources:
+            icc_bytes = resources.get_data(Resource.ICC_PROFILE)
+            if icc_bytes:
+                src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
+                dst_prof = ImageCms.createProfile("sRGB")
+                rgb = ImageCms.profileToProfile(stitched.convert("RGB"), src_prof, dst_prof, outputMode="RGB")
+                rgb = rgb.convert("RGBA")
+                rgb.putalpha(stitched.getchannel("A"))
+                stitched = rgb
+    except Exception:
+        pass
     return stitched
 
 
@@ -686,6 +705,7 @@ def write_h5(
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <link rel="icon" href="data:," />
     <title>PSD to H5 Preview</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>

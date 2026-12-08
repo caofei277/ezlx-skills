@@ -240,7 +240,7 @@ def render_standalone_layer_html(layer: dict[str, Any], index: int, text_mode: s
     if not use_semantic:
         src = url_path(layer["asset"])
         return (
-            f'      <img class="psd-layer" src="{src}" alt="{alt}" decoding="async" '
+            f'      <img class="psd-layer" src="{src}" alt="{alt}" '
             f'data-layer="{escape(layer["name"], quote=True)}" data-kind="{escape(str(layer["kind"]), quote=True)}" '
             f'data-text="{alt}" style="{base_style}" />'
         )
