@@ -222,21 +222,31 @@ class TestExportPsdFixes(unittest.TestCase):
 
 class TestFontAuditAndFlowBuilder(unittest.TestCase):
     def test_hidden_layers_do_not_pollute_visible_walk(self):
-        vis = SimpleNamespace(name="vis", kind="type", visible=True, clipping=False)
-        hid = SimpleNamespace(name="hid", kind="type", visible=False, clipping=False)
-        hid_group = [SimpleNamespace(name="nested", kind="type", visible=True, clipping=False)]
-        grp = SimpleNamespace(name="g", kind="group", visible=False, clipping=False, __iter__=lambda self: iter(hid_group))
-        # Wrap iterable group cleanly
+        vis = SimpleNamespace(name="vis", kind="type", visible=True, clipping=False, effects=[])
+        hid = SimpleNamespace(name="hid", kind="type", visible=False, clipping=False, effects=[])
+        hid_group = [SimpleNamespace(name="nested", kind="type", visible=True, clipping=False, effects=[])]
+        eff_child = [SimpleNamespace(name="in_effect_grp", kind="type", visible=True, clipping=False, effects=[])]
+
         class FakeGroup(list):
             kind = "group"
             visible = False
             clipping = False
+            effects = []
             name = "g"
-        result = list(font_audit.walk_layers([vis, hid, FakeGroup(hid_group)]))
+
+        class FakeEffectGroup(list):
+            kind = "group"
+            visible = True
+            clipping = False
+            effects = [SimpleNamespace(enabled=True)]
+            name = "eg"
+
+        result = list(font_audit.walk_layers([vis, hid, FakeGroup(hid_group), FakeEffectGroup(eff_child)]))
         vis_map = {layer.name: v for layer, v in result}
         self.assertTrue(vis_map["vis"])
         self.assertFalse(vis_map["hid"])
         self.assertFalse(vis_map["nested"])
+        self.assertFalse(vis_map["in_effect_grp"])
 
     def test_collect_font_text_per_font_and_multi_run(self):
         states = {

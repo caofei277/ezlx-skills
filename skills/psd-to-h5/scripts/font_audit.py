@@ -16,8 +16,20 @@ def load_psd_image():
     return PSDImage
 
 
-def walk_layers(node: Any, parent_visible: bool = True) -> Iterable[tuple[Any, bool]]:
-    """Yield (layer, effective_visibility) honoring group and clipping-base visibility."""
+def _has_enabled_effects(layer: Any) -> bool:
+    try:
+        items = list(getattr(layer, "effects", ()) or ())
+    except Exception:
+        return False
+    return any(getattr(effect, "enabled", True) for effect in items)
+
+
+def walk_layers(
+    node: Any,
+    parent_visible: bool = True,
+    in_raster_group: bool = False,
+) -> Iterable[tuple[Any, bool]]:
+    """Yield (layer, semantic_active) honoring visibility, clipping bases, and group-effect boundaries."""
     last_base_visible: bool | None = None
     for child in node:
         is_clipping = bool(getattr(child, "clipping", False))
@@ -27,13 +39,21 @@ def walk_layers(node: Any, parent_visible: bool = True) -> Iterable[tuple[Any, b
         else:
             visible = parent_visible and own_visible
             last_base_visible = visible
-        yield child, visible
-        if getattr(child, "kind", None) == "group":
-            yield from walk_layers(child, visible)
+        kind = getattr(child, "kind", None)
+        is_effect_group = kind == "group" and _has_enabled_effects(child)
+        # Layers inside a group-effect boundary or with their own effects are
+        # rasterized as PNG/WebP and do not require WebFont files.
+        active = visible and not in_raster_group and not is_clipping and not _has_enabled_effects(child)
+        yield child, active
+        if kind == "group":
+            yield from walk_layers(child, visible, in_raster_group or is_effect_group)
 
 
 def layer_font_names(layer: Any) -> set[str]:
     if getattr(layer, "kind", None) != "type":
+        return set()
+    text = getattr(layer, "text", None)
+    if not isinstance(text, str) or not text.strip():
         return set()
     try:
         resources = getattr(layer, "resource_dict", {}) or {}
