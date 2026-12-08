@@ -22,12 +22,31 @@ def load_flow(path: Path) -> dict[str, Any]:
     return value
 
 
-def print_report(flow_path: Path, scan: dict[str, Any], audit: dict[str, Any]) -> None:
+def print_report(
+    flow_path: Path,
+    scan: dict[str, Any],
+    audit: dict[str, Any],
+    project: dict[str, Any] | None = None,
+) -> None:
     print(f"font audit: {flow_path}")
     if scan["psds"]:
         print("PSD sources:")
         for path in scan["psds"]:
             print(f"  - {path}")
+    has_target_width = bool(isinstance(project, dict) and int(project.get("targetWidth", 0) or 0) > 0)
+    for canvas in scan.get("canvases", []):
+        w, h = int(canvas.get("width", 0)), int(canvas.get("height", 0))
+        if canvas.get("exceeds_30k"):
+            print(
+                f"CANVAS WARNING: {canvas['psd']} is {w}x{h} (>30000 px per axis); "
+                "full-span layers will hit topil-fallback and decode large bitmaps. "
+                "Consider resizing in Photoshop or setting project.targetWidth + project.assetDpr."
+            )
+        elif w > 2000 and not has_target_width:
+            print(
+                f"CANVAS NOTE: {canvas['psd']} is wide ({w}x{h}) without project.targetWidth; "
+                "consider setting targetWidth (e.g. 750) and assetDpr (e.g. 2) for 300DPI/print PSDs."
+            )
     if not scan["required"]:
         print("required fonts: none found")
     else:
@@ -83,6 +102,7 @@ def main() -> int:
             audit = audit_project_fonts(scan["required"], project, base_dir)
             data["_fontAudit"] = {
                 "说明": "由 analyze_fonts.py 根据可见 PSD 文本图层生成；字体文件补齐后重新运行构建审计。",
+                "canvases": scan.get("canvases", []),
                 "required": scan["required"],
                 "hiddenRequired": scan.get("hidden_required", []),
                 "missingMapping": audit["missing_mapping"],
@@ -91,7 +111,7 @@ def main() -> int:
             }
             flow_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         audit = audit_project_fonts(scan["required"], project, base_dir)
-        print_report(flow_path, scan, audit)
+        print_report(flow_path, scan, audit, project=project)
         return 1 if args.strict and (scan["errors"] or not audit["ready"]) else 0
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import re
@@ -15,6 +16,7 @@ from render_common import (
     MANUAL_LINE_BREAK_JS,
     build_stage_css,
     infer_font_weight,
+    map_blend_mode,
     render_standalone_layer_html,
     sanitize_stem,
     semantic_eligibility,
@@ -664,6 +666,92 @@ def render_layer(
     return image.convert("RGBA"), "topil-fallback", composite_error, as_bounds(getattr(layer, "bbox", None))
 
 
+def inspect_solid_fill(image: Any) -> str | None:
+    """Return #rrggbb when an exported layer image is a uniform, fully opaque solid color."""
+    try:
+        rgba = image.convert("RGBA") if getattr(image, "mode", None) != "RGBA" else image
+        extrema = rgba.getextrema()
+        if (
+            len(extrema) == 4
+            and extrema[3] == (255, 255)
+            and extrema[0][0] == extrema[0][1]
+            and extrema[1][0] == extrema[1][1]
+            and extrema[2][0] == extrema[2][1]
+        ):
+            return f"#{extrema[0][0]:02x}{extrema[1][0]:02x}{extrema[2][0]:02x}"
+    except Exception:
+        return None
+    return None
+
+
+def detect_placeholder_hint(image: Any, scaled_bounds: list[int], kind: str) -> str | None:
+    """Flag large opaque solid-black shapes/bitmaps as likely missing-artwork placeholders."""
+    if kind not in ("shape", "pixel", "smartobject"):
+        return None
+    area = max(0, scaled_bounds[2] - scaled_bounds[0]) * max(0, scaled_bounds[3] - scaled_bounds[1])
+    if area < 10000:
+        return None
+    try:
+        import numpy as np
+
+        rgba = image.convert("RGBA") if getattr(image, "mode", None) != "RGBA" else image
+        arr = np.asarray(rgba)
+        opaque = arr[:, :, 3] > 128
+        opaque_count = int(opaque.sum())
+        if opaque_count == 0 or (opaque_count / float(arr.shape[0] * arr.shape[1])) < 0.80:
+            return None
+        rgb_max = arr[:, :, :3].max(axis=2)
+        black_ratio = float((rgb_max[opaque] <= 5).mean())
+        if black_ratio >= 0.98:
+            return "large-solid-black-region"
+    except Exception:
+        return None
+    return None
+
+
+def extract_smart_object_text(layer: Any, max_items: int = 20) -> list[str]:
+    """Best-effort text extraction from embedded PSD/PSB smart objects."""
+    if getattr(layer, "kind", None) != "smartobject":
+        return []
+    try:
+        so = getattr(layer, "smart_object", None)
+        data = getattr(so, "data", None)
+        if not isinstance(data, (bytes, bytearray)):
+            return []
+        filetype = str(getattr(so, "filetype", "") or "").lower().strip(".")
+        if data[:4] != b"8BPS" and filetype not in ("psd", "psb"):
+            return []
+        from psd_tools import PSDImage
+
+        embedded = PSDImage.open(io.BytesIO(data))
+        texts: list[str] = []
+        seen: set[str] = set()
+
+        def _walk_embedded(node: Any, parent_visible: bool = True) -> None:
+            for child in node:
+                visible = parent_visible and bool(getattr(child, "visible", True))
+                if not visible:
+                    continue
+                if getattr(child, "kind", None) == "type":
+                    raw = getattr(child, "text", None)
+                    if isinstance(raw, str):
+                        cleaned = re.sub(r"\s+", " ", raw.replace("\r", " ")).strip()
+                        if cleaned and cleaned not in seen:
+                            seen.add(cleaned)
+                            texts.append(cleaned[:120])
+                            if len(texts) >= max_items:
+                                return
+                elif getattr(child, "kind", None) == "group":
+                    _walk_embedded(child, visible)
+                    if len(texts) >= max_items:
+                        return
+
+        _walk_embedded(embedded)
+        return texts
+    except Exception:
+        return []
+
+
 def save_layer_asset(image: Any, assets_dir: Path, name: str, order: int, asset_format: str) -> tuple[str, str]:
     """Save a rendered RGBA image in png/webp/auto format and return (relative_asset, format)."""
     chosen = asset_format
@@ -873,6 +961,33 @@ def main() -> None:
             if text is not None:
                 record["psd_line_count"] = count_rendered_lines(image, record.get("font_size") or 16.0)
                 scale_text_record(record, coord_scale)
+            else:
+                solid_hex = inspect_solid_fill(image)
+                canvas_area = max(1, width * height)
+                layer_area = max(0, record["bounds"][2] - record["bounds"][0]) * max(0, record["bounds"][3] - record["bounds"][1])
+                if (
+                    solid_hex
+                    and not record["effects"]
+                    and map_blend_mode(record.get("blend_mode")) is None
+                    and (layer_area >= canvas_area * 0.25 or layer_area >= 200000)
+                ):
+                    record["solid_color"] = solid_hex
+                    record["css_background_eligible"] = True
+                placeholder_hint = detect_placeholder_hint(image, record["bounds"], kind)
+                if placeholder_hint:
+                    record["placeholder_hint"] = placeholder_hint
+                    warnings.append(
+                        f"layer {name!r} ({kind}) looks like a placeholder ({placeholder_hint}); "
+                        "verify whether artwork is missing in source PSD"
+                    )
+                if kind == "smartobject":
+                    embedded = extract_smart_object_text(layer)
+                    if embedded:
+                        record["embedded_text"] = embedded
+                        warnings.append(
+                            f"smartobject layer {name!r} contains embedded text {embedded[:3]!r}; "
+                            "consider semantic rebuild if interactive/editable"
+                        )
             if pixel_scale < 0.999:
                 from PIL import Image
 
