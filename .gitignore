@@ -1,0 +1,6 @@
+# Python 字节码缓存
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
